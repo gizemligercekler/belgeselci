@@ -1,12 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChapterTitleEntry,
+  ChapterTitleStyleConfig,
+  DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_EDITOR_SETTINGS,
+  DEFAULT_PLAN_PREFERENCES,
   DEFAULT_SUBTITLE_STYLE,
   DEFAULT_ZOOM_SPEED_PER_SEC,
   DialogueSubtitleEntry,
   EditorSettings,
   GeneratedScenePlanItem,
   PersistedSession,
+  PersistedUserPreferences,
+  PlanPreferences,
   SubtitleSourceMode,
   SubtitleStyleConfig,
   TimelineScene,
@@ -41,9 +47,23 @@ import { SettingsModal } from './components/SettingsModal';
 import { Step1Upload } from './components/Step1Upload';
 import { Step2Timeline } from './components/Step2Timeline';
 import { Step3Export } from './components/Step3Export';
-import { StandaloneTranscriber } from './components/StandaloneTranscriber';
+import {
+  PREPROD_STORAGE_KEY,
+  StandaloneTranscriber,
+} from './components/StandaloneTranscriber';
 
 const STORAGE_KEY = 'belgesel_kurgu_asistani_v1';
+const PREFS_STORAGE_KEY = 'belgesel_kurgu_prefs_v1';
+const VIEW_STORAGE_KEY = 'belgesel_kurgu_view_v1';
+
+function loadSavedView(): AppView {
+  try {
+    const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
+    return raw === 'transcribe' ? 'transcribe' : 'editor';
+  } catch {
+    return 'editor';
+  }
+}
 
 function loadPersistedSession(): Partial<PersistedSession> | null {
   try {
@@ -55,27 +75,67 @@ function loadPersistedSession(): Partial<PersistedSession> | null {
   }
 }
 
+function loadPersistedPreferences(): Partial<PersistedUserPreferences> | null {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as Partial<PersistedUserPreferences>;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const initial = useRef<Partial<PersistedSession> | null>(null);
+  const initialPrefs = useRef<Partial<PersistedUserPreferences> | null>(null);
   if (initial.current === null) {
     initial.current = loadPersistedSession() ?? {};
   }
+  if (initialPrefs.current === null) {
+    initialPrefs.current = loadPersistedPreferences() ?? {};
+  }
 
   const saved = initial.current;
+  const savedPrefs = initialPrefs.current;
   const hasSavedTimeline = Boolean(saved?.scenes && saved.scenes.length > 0);
 
-  const [activeView, setActiveView] = useState<AppView>('editor');
+  const [activeView, setActiveView] = useState<AppView>(() => loadSavedView());
   const [activeStep, setActiveStep] = useState<WizardStep>(
     hasSavedTimeline ? 2 : 1
   );
+  const [hasPreprodData, setHasPreprodData] = useState<boolean>(false);
+  const [resetNonce, setResetNonce] = useState<number>(0);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, activeView);
+    } catch {
+      // ignore
+    }
+  }, [activeView]);
+  const mergedSettingsSource = savedPrefs?.settings || saved?.settings;
   const [settings, setSettings] = useState<EditorSettings>({
-    deepgramApiKey: saved?.settings?.deepgramApiKey || DEFAULT_EDITOR_SETTINGS.deepgramApiKey,
+    deepgramApiKey: mergedSettingsSource?.deepgramApiKey || DEFAULT_EDITOR_SETTINGS.deepgramApiKey,
     deepgramModel:
-      saved?.settings?.deepgramModel === 'nova-2'
+      mergedSettingsSource?.deepgramModel === 'nova-2'
         ? 'nova-2'
         : DEFAULT_EDITOR_SETTINGS.deepgramModel,
-    alignmentModel: saved?.settings?.alignmentModel || DEFAULT_EDITOR_SETTINGS.alignmentModel,
-    customApiKey: saved?.settings?.customApiKey || DEFAULT_EDITOR_SETTINGS.customApiKey,
+    alignmentModel: mergedSettingsSource?.alignmentModel || DEFAULT_EDITOR_SETTINGS.alignmentModel,
+    customApiKey: mergedSettingsSource?.customApiKey || DEFAULT_EDITOR_SETTINGS.customApiKey,
+  });
+  const [planPrefs, setPlanPrefs] = useState<PlanPreferences>({
+    maxSceneSec:
+      typeof savedPrefs?.planPrefs?.maxSceneSec === 'number' && savedPrefs.planPrefs.maxSceneSec >= 10
+        ? savedPrefs.planPrefs.maxSceneSec
+        : DEFAULT_PLAN_PREFERENCES.maxSceneSec,
+    targetScenesChoice:
+      typeof savedPrefs?.planPrefs?.targetScenesChoice === 'number'
+        ? savedPrefs.planPrefs.targetScenesChoice
+        : DEFAULT_PLAN_PREFERENCES.targetScenesChoice,
+    styleDirection:
+      typeof savedPrefs?.planPrefs?.styleDirection === 'string'
+        ? savedPrefs.planPrefs.styleDirection
+        : DEFAULT_PLAN_PREFERENCES.styleDirection,
   });
   const [hasServerGeminiKey, setHasServerGeminiKey] = useState(true);
   const [hasDeepgramKey, setHasDeepgramKey] = useState(false);
@@ -103,29 +163,65 @@ export default function App() {
   const [timingPlanFileName, setTimingPlanFileName] = useState<string>('');
   const [timingPlanEntries, setTimingPlanEntries] = useState<TimingPlanEntry[]>([]);
 
-  // Core timeline, subtitle & transcript state
-  const [zoomSpeedPerSec, setZoomSpeedPerSec] = useState<number>(
-    typeof saved?.zoomSpeedPerSec === 'number' && saved.zoomSpeedPerSec >= 0.001
-      ? saved.zoomSpeedPerSec
-      : DEFAULT_ZOOM_SPEED_PER_SEC
-  );
+  // Core timeline, subtitle & transcript state (preferences always survive refresh & reset)
+  const initialZoomSpeed =
+    typeof savedPrefs?.zoomSpeedPerSec === 'number' && savedPrefs.zoomSpeedPerSec >= 0.001
+      ? savedPrefs.zoomSpeedPerSec
+      : typeof saved?.zoomSpeedPerSec === 'number' && saved.zoomSpeedPerSec >= 0.001
+        ? saved.zoomSpeedPerSec
+        : DEFAULT_ZOOM_SPEED_PER_SEC;
+
+  const [zoomSpeedPerSec, setZoomSpeedPerSec] = useState<number>(initialZoomSpeed);
   const [burnSubtitles, setBurnSubtitles] = useState<boolean>(
-    Boolean(saved?.burnSubtitles)
+    typeof savedPrefs?.burnSubtitles === 'boolean'
+      ? savedPrefs.burnSubtitles
+      : Boolean(saved?.burnSubtitles)
   );
   const [selectiveSubtitles, setSelectiveSubtitles] = useState<DialogueSubtitleEntry[]>(
     Array.isArray(saved?.selectiveSubtitles) ? saved.selectiveSubtitles : []
   );
   const [subtitleSourceMode, setSubtitleSourceMode] = useState<SubtitleSourceMode>(
-    saved?.subtitleSourceMode === 'selective' || saved?.subtitleSourceMode === 'full'
-      ? saved.subtitleSourceMode
-      : Array.isArray(saved?.selectiveSubtitles) && saved.selectiveSubtitles.length > 0
-        ? 'selective'
-        : 'full'
+    savedPrefs?.subtitleSourceMode === 'selective' || savedPrefs?.subtitleSourceMode === 'full'
+      ? savedPrefs.subtitleSourceMode
+      : saved?.subtitleSourceMode === 'selective' || saved?.subtitleSourceMode === 'full'
+        ? saved.subtitleSourceMode
+        : Array.isArray(saved?.selectiveSubtitles) && saved.selectiveSubtitles.length > 0
+          ? 'selective'
+          : 'full'
   );
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleConfig>({
     ...DEFAULT_SUBTITLE_STYLE,
     ...(saved?.subtitleStyle || {}),
+    ...(savedPrefs?.subtitleStyle || {}),
   });
+  const [burnChapterTitles, setBurnChapterTitles] = useState<boolean>(
+    typeof savedPrefs?.burnChapterTitles === 'boolean'
+      ? savedPrefs.burnChapterTitles
+      : Boolean(saved?.burnChapterTitles)
+  );
+  const [chapterTitleStyle, setChapterTitleStyle] = useState<ChapterTitleStyleConfig>(() => {
+    const raw = {
+      ...(saved?.chapterTitleStyle || {}),
+      ...(savedPrefs?.chapterTitleStyle || {}),
+    } as Partial<ChapterTitleStyleConfig>;
+    const isLegacySchema = !raw.variant;
+    const legacyFade = typeof raw.fadeMs === 'number' ? raw.fadeMs : 600;
+    return {
+      ...DEFAULT_CHAPTER_TITLE_STYLE,
+      ...raw,
+      fadeInMs: typeof raw.fadeInMs === 'number' ? raw.fadeInMs : isLegacySchema ? legacyFade : DEFAULT_CHAPTER_TITLE_STYLE.fadeInMs,
+      fadeOutMs: typeof raw.fadeOutMs === 'number' ? raw.fadeOutMs : isLegacySchema ? legacyFade : DEFAULT_CHAPTER_TITLE_STYLE.fadeOutMs,
+      defaultDurationSec:
+        isLegacySchema && raw.defaultDurationSec === 5
+          ? 7
+          : typeof raw.defaultDurationSec === 'number'
+            ? raw.defaultDurationSec
+            : DEFAULT_CHAPTER_TITLE_STYLE.defaultDurationSec,
+    };
+  });
+  const [chapterTitles, setChapterTitles] = useState<ChapterTitleEntry[]>(
+    Array.isArray(saved?.chapterTitles) ? saved.chapterTitles : []
+  );
   const [alignmentModelUsed, setAlignmentModelUsed] = useState<string>(
     saved?.alignmentModelUsed || ''
   );
@@ -134,11 +230,7 @@ export default function App() {
   );
   const [scenes, setScenes] = useState<TimelineScene[]>(() => {
     const rawScenes = Array.isArray(saved?.scenes) ? saved.scenes : [];
-    const speed =
-      typeof saved?.zoomSpeedPerSec === 'number' && saved.zoomSpeedPerSec >= 0.001
-        ? saved.zoomSpeedPerSec
-        : DEFAULT_ZOOM_SPEED_PER_SEC;
-    return rawScenes.length > 0 ? recalculateAllScenes(rawScenes, speed) : [];
+    return rawScenes.length > 0 ? recalculateAllScenes(rawScenes, initialZoomSpeed) : [];
   });
 
   // Processing state (Step 1)
@@ -161,7 +253,35 @@ export default function App() {
     });
   }, []);
 
-  // Auto-save timeline, transcript, zoom speed, subtitles & settings to localStorage
+  // Auto-save durable user preferences (survives page reloads AND "Yeni Kurgu Başlat" resets)
+  useEffect(() => {
+    try {
+      const prefsPayload: PersistedUserPreferences = {
+        zoomSpeedPerSec,
+        burnSubtitles,
+        subtitleSourceMode,
+        subtitleStyle,
+        burnChapterTitles,
+        chapterTitleStyle,
+        settings,
+        planPrefs,
+      };
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefsPayload));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    zoomSpeedPerSec,
+    burnSubtitles,
+    subtitleSourceMode,
+    subtitleStyle,
+    burnChapterTitles,
+    chapterTitleStyle,
+    settings,
+    planPrefs,
+  ]);
+
+  // Auto-save active project session to localStorage
   useEffect(() => {
     try {
       const payload: PersistedSession = {
@@ -172,6 +292,9 @@ export default function App() {
         subtitleSourceMode,
         subtitleStyle,
         selectiveSubtitles,
+        burnChapterTitles,
+        chapterTitleStyle,
+        chapterTitles,
         alignmentModelUsed,
         transcriptSegments,
         scenes,
@@ -189,6 +312,9 @@ export default function App() {
     subtitleSourceMode,
     subtitleStyle,
     selectiveSubtitles,
+    burnChapterTitles,
+    chapterTitleStyle,
+    chapterTitles,
     alignmentModelUsed,
     transcriptSegments,
     scenes,
@@ -562,17 +688,19 @@ export default function App() {
     setTotalAudioDuration(0);
     setTranscriptSegments([]);
     setSelectiveSubtitles([]);
-    setSubtitleSourceMode('full');
+    setChapterTitles([]);
     setScenes([]);
     setAlignmentModelUsed('');
-    setBurnSubtitles(false);
-    setZoomSpeedPerSec(DEFAULT_ZOOM_SPEED_PER_SEC);
     setErrorMessage(null);
     setRealignError(null);
     setActiveStep(1);
     setResetConfirmOpen(false);
+    setResetNonce((n) => n + 1);
+    // Clear active project sessions (Editor + Pre-Production Studio);
+    // ALWAYS keep PREFS_STORAGE_KEY (zoom speed, subtitle & chapter title styles/colors/fades, plan & API settings) intact!
     try {
       window.localStorage.removeItem(STORAGE_KEY);
+      window.localStorage.removeItem(PREPROD_STORAGE_KEY);
     } catch {
       // ignore
     }
@@ -631,12 +759,14 @@ export default function App() {
   const canAccessStep2 = scenes.length > 0;
   const canAccessStep3 = scenes.length > 0;
   const hasAnyData = Boolean(
-    audioFileName ||
+    hasPreprodData ||
+      audioFileName ||
       srtFileName ||
       timingPlanFileName ||
       images.length > 0 ||
       scenes.length > 0 ||
-      selectiveSubtitles.length > 0
+      selectiveSubtitles.length > 0 ||
+      chapterTitles.length > 0
   );
 
   const handleUseStandaloneTranscriptInEditor = (
@@ -646,7 +776,8 @@ export default function App() {
     durationSec: number,
     generatedPlan?: GeneratedScenePlanItem[],
     planFileName?: string,
-    extractedSelective?: DialogueSubtitleEntry[]
+    extractedSelective?: DialogueSubtitleEntry[],
+    extractedChapters?: ChapterTitleEntry[]
   ) => {
     if (extractedSegments.length > 0) {
       setSrtFileName(sourceSrtName);
@@ -656,6 +787,10 @@ export default function App() {
       setSelectiveSubtitles(extractedSelective);
       setSubtitleSourceMode('selective');
       setBurnSubtitles(true);
+    }
+    if (extractedChapters && extractedChapters.length > 0) {
+      setChapterTitles(extractedChapters);
+      setBurnChapterTitles(true);
     }
     if (generatedPlan && generatedPlan.length > 0) {
       setTimingPlanEntries(generatedPlan);
@@ -693,7 +828,14 @@ export default function App() {
             settings={settings}
             hasDeepgramKey={hasDeepgramKey}
             subtitleStyle={subtitleStyle}
+            chapterTitleStyle={chapterTitleStyle}
+            planPrefs={planPrefs}
+            resetNonce={resetNonce}
+            onHasDataChange={setHasPreprodData}
+            onRequestClearAll={() => setResetConfirmOpen(true)}
             onChangeSubtitleStyle={setSubtitleStyle}
+            onChangeChapterTitleStyle={setChapterTitleStyle}
+            onChangePlanPrefs={setPlanPrefs}
             onOpenSettings={() => setSettingsOpen(true)}
             onUseTranscriptInEditor={handleUseStandaloneTranscriptInEditor}
           />
@@ -738,6 +880,9 @@ export default function App() {
             burnSubtitles={burnSubtitles}
             subtitleStyle={subtitleStyle}
             subtitleSourceLabel={activeSubtitleSourceLabel}
+            burnChapterTitles={burnChapterTitles}
+            chapterTitles={chapterTitles}
+            chapterTitleStyle={chapterTitleStyle}
             alignmentModelUsed={alignmentModelUsed}
             isRealigning={isRealigning}
             realignRetryNotice={realignRetryNotice}
@@ -748,6 +893,7 @@ export default function App() {
             images={images}
             onChangeZoomSpeed={handleChangeZoomSpeed}
             onToggleSubtitles={setBurnSubtitles}
+            onToggleChapterTitles={setBurnChapterTitles}
             onRealignWithHydrogen={handleRealignWithHydrogen}
             onAdjustSceneDuration={handleAdjustSceneDuration}
             onToggleZoomDirection={handleToggleZoomDirection}
@@ -768,11 +914,17 @@ export default function App() {
             subtitleSourceMode={subtitleSourceMode}
             subtitleStyle={subtitleStyle}
             activeSubtitleSegments={activeSubtitleSegments}
+            burnChapterTitles={burnChapterTitles}
+            chapterTitles={chapterTitles}
+            chapterTitleStyle={chapterTitleStyle}
             scenes={scenes}
             onChangeAudioFileName={setAudioFileName}
             onToggleSubtitles={setBurnSubtitles}
             onChangeSubtitleSourceMode={setSubtitleSourceMode}
             onChangeSubtitleStyle={setSubtitleStyle}
+            onToggleChapterTitles={setBurnChapterTitles}
+            onChangeChapterTitleStyle={setChapterTitleStyle}
+            onChangeChapterTitles={setChapterTitles}
             onUploadCustomSelectiveSrt={(file) => void handleUploadCustomSelectiveSrt(file)}
             onBackToTimeline={() => setActiveStep(2)}
           />
@@ -802,10 +954,11 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <h2 className="font-display text-lg font-medium text-[#F1F5F9]">
-              Yeni Kurgu Başlat
+              Her Şeyi Temizle
             </h2>
             <p className="mt-2 text-xs leading-relaxed text-[#94A3B8]">
-              Mevcut zaman çizelgesi, transkript ve yüklü medya listesi temizlenecek. Ayarlarınız korunur.
+              Transkript, sahne planı, seçme altyazılar, bölüm başlıkları ve zaman çizelgesi temizlenecek.
+              Zoom hızı, altyazı/bölüm başlığı stilleri, renkler, fade süreleri ve API ayarlarınız korunur.
               Devam etmek istiyor musunuz?
             </p>
             <div className="mt-5 flex items-center justify-end gap-2">

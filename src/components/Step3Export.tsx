@@ -13,8 +13,12 @@ import {
   Upload,
   ChevronDown,
   ChevronUp,
+  Bookmark,
+  Plus,
 } from 'lucide-react';
 import {
+  ChapterTitleEntry,
+  ChapterTitleStyleConfig,
   DialogueSubtitleEntry,
   SubtitleSourceMode,
   SubtitleStyleConfig,
@@ -25,12 +29,17 @@ import {
   buildTimelineJson,
   downloadKurguPaketiZip,
   downloadTextFile,
+  generateChaptersAss,
   generateExportReadme,
   generateRenderPy,
 } from '../utils/exportBundle';
 import { segmentsToSrt } from '../utils/mediaUtils';
 import { formatMMSS, formatZoomSpeedPct } from '../utils/timelineMath';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
+import {
+  ChapterTitleStyleEditor,
+  getChapterFadeTiming,
+} from './ChapterTitleStyleEditor';
 
 interface Step3ExportProps {
   audioFileName: string;
@@ -42,16 +51,22 @@ interface Step3ExportProps {
   subtitleSourceMode: SubtitleSourceMode;
   subtitleStyle: SubtitleStyleConfig;
   activeSubtitleSegments: TranscriptSegment[];
+  burnChapterTitles: boolean;
+  chapterTitles: ChapterTitleEntry[];
+  chapterTitleStyle: ChapterTitleStyleConfig;
   scenes: TimelineScene[];
   onChangeAudioFileName: (name: string) => void;
   onToggleSubtitles: (enabled: boolean) => void;
   onChangeSubtitleSourceMode: (mode: SubtitleSourceMode) => void;
   onChangeSubtitleStyle: (style: SubtitleStyleConfig) => void;
+  onToggleChapterTitles: (enabled: boolean) => void;
+  onChangeChapterTitleStyle: (style: ChapterTitleStyleConfig) => void;
+  onChangeChapterTitles: (next: ChapterTitleEntry[]) => void;
   onUploadCustomSelectiveSrt: (file: File) => void;
   onBackToTimeline: () => void;
 }
 
-type PreviewTab = 'readme' | 'render' | 'timeline' | 'subtitles';
+type PreviewTab = 'readme' | 'render' | 'timeline' | 'subtitles' | 'chapters';
 
 export const Step3Export: React.FC<Step3ExportProps> = ({
   audioFileName,
@@ -63,24 +78,35 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   subtitleSourceMode,
   subtitleStyle,
   activeSubtitleSegments,
+  burnChapterTitles,
+  chapterTitles,
+  chapterTitleStyle,
   scenes,
   onChangeAudioFileName,
   onToggleSubtitles,
   onChangeSubtitleSourceMode,
   onChangeSubtitleStyle,
+  onToggleChapterTitles,
+  onChangeChapterTitleStyle,
+  onChangeChapterTitles,
   onUploadCustomSelectiveSrt,
   onBackToTimeline,
 }) => {
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const [activeTab, setActiveTab] = useState<PreviewTab>('readme');
   const [showStyleEditor, setShowStyleEditor] = useState(true);
+  const [showChapterStyleEditor, setShowChapterStyleEditor] = useState(true);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadedOnce, setDownloadedOnce] = useState(false);
   const [copiedTab, setCopiedTab] = useState<PreviewTab | null>(null);
 
   const hasSubtitlesAvailable = activeSubtitleSegments.length > 0;
   const effectiveBurnSubtitles = burnSubtitles && hasSubtitlesAvailable;
-  const packageFileCount = effectiveBurnSubtitles ? 4 : 3;
+  const hasChaptersAvailable = chapterTitles.length > 0;
+  const effectiveBurnChapters = burnChapterTitles && hasChaptersAvailable;
+  const { fadeInMs: chFadeInMs, fadeOutMs: chFadeOutMs } = getChapterFadeTiming(chapterTitleStyle);
+  const packageFileCount =
+    3 + (effectiveBurnSubtitles ? 1 : 0) + (effectiveBurnChapters ? 1 : 0);
   const isUsingSelective =
     subtitleSourceMode === 'selective' && selectiveSubtitles.length > 0;
 
@@ -96,12 +122,25 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           zoomSpeedPerSec,
           scenes,
           effectiveBurnSubtitles,
-          subtitleStyle
+          subtitleStyle,
+          effectiveBurnChapters,
+          chapterTitles,
+          chapterTitleStyle
         ),
         null,
         2
       ),
-    [audioFileName, totalAudioDuration, zoomSpeedPerSec, scenes, effectiveBurnSubtitles, subtitleStyle]
+    [
+      audioFileName,
+      totalAudioDuration,
+      zoomSpeedPerSec,
+      scenes,
+      effectiveBurnSubtitles,
+      subtitleStyle,
+      effectiveBurnChapters,
+      chapterTitles,
+      chapterTitleStyle,
+    ]
   );
 
   const renderPyStr = useMemo(() => generateRenderPy(), []);
@@ -111,6 +150,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     [hasSubtitlesAvailable, activeSubtitleSegments]
   );
 
+  const chaptersAssStr = useMemo(
+    () => (effectiveBurnChapters ? generateChaptersAss(chapterTitles, chapterTitleStyle) : ''),
+    [effectiveBurnChapters, chapterTitles, chapterTitleStyle]
+  );
+
   const readmeStr = useMemo(
     () =>
       generateExportReadme(
@@ -118,13 +162,25 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         totalAudioDuration,
         scenes.length,
         zoomSpeedPerSec,
-        effectiveBurnSubtitles
+        effectiveBurnSubtitles,
+        effectiveBurnChapters
       ),
-    [audioFileName, totalAudioDuration, scenes.length, zoomSpeedPerSec, effectiveBurnSubtitles]
+    [
+      audioFileName,
+      totalAudioDuration,
+      scenes.length,
+      zoomSpeedPerSec,
+      effectiveBurnSubtitles,
+      effectiveBurnChapters,
+    ]
   );
 
   const currentTab: PreviewTab =
-    activeTab === 'subtitles' && !effectiveBurnSubtitles ? 'readme' : activeTab;
+    activeTab === 'subtitles' && !effectiveBurnSubtitles
+      ? 'readme'
+      : activeTab === 'chapters' && !effectiveBurnChapters
+        ? 'readme'
+        : activeTab;
 
   const activeContent =
     currentTab === 'timeline'
@@ -133,7 +189,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         ? renderPyStr
         : currentTab === 'subtitles'
           ? subtitlesSrtStr
-          : readmeStr;
+          : currentTab === 'chapters'
+            ? chaptersAssStr
+            : readmeStr;
 
   const activeFileName =
     currentTab === 'timeline'
@@ -142,7 +200,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         ? 'render.py'
         : currentTab === 'subtitles'
           ? 'subtitles.srt'
-          : 'README.md';
+          : currentTab === 'chapters'
+            ? 'chapters.ass'
+            : 'README.md';
 
   const handleDownloadZip = async () => {
     setIsDownloading(true);
@@ -154,12 +214,36 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         scenes,
         effectiveBurnSubtitles,
         activeSubtitleSegments,
-        subtitleStyle
+        subtitleStyle,
+        effectiveBurnChapters,
+        chapterTitles,
+        chapterTitleStyle
       );
       setDownloadedOnce(true);
     } finally {
       setIsDownloading(false);
     }
+  };
+
+  const handleQuickAddChapter = () => {
+    const nextIdx = chapterTitles.length + 1;
+    const startSec =
+      chapterTitles.length > 0
+        ? Math.min(
+            Math.max(0, totalAudioDuration - 5),
+            Math.round(chapterTitles[chapterTitles.length - 1].startSec + 60)
+          )
+        : 0;
+    const added: ChapterTitleEntry = {
+      id: `chapter_step3_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      startSec,
+      durationSec: chapterTitleStyle.defaultDurationSec,
+      eyebrow: `BÖLÜM ${nextIdx}`,
+      title: `Bölüm ${nextIdx}`,
+    };
+    onChangeChapterTitles([...chapterTitles, added].sort((a, b) => a.startSec - b.startSec));
+    onToggleChapterTitles(true);
+    setShowChapterStyleEditor(true);
   };
 
   const handleCopyActive = async () => {
@@ -190,6 +274,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             {effectiveBurnSubtitles && (
               <>
                 , <span className="font-mono text-[#CBD5E1]">subtitles.srt</span>
+              </>
+            )}
+            {effectiveBurnChapters && (
+              <>
+                , <span className="font-mono text-[#CBD5E1]">chapters.ass</span>
               </>
             )}{' '}
             ve <span className="font-mono text-[#CBD5E1]">README.md</span>.
@@ -380,6 +469,115 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           )}
         </div>
 
+        {/* Optional Burn Documentary Chapter Titles (Lower-Left Box + <1s Fade) */}
+        <div className="mt-4 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Bookmark
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  effectiveBurnChapters ? 'text-[#D99B26]' : 'text-[#64748B]'
+                }`}
+              />
+              <div>
+                <p className="text-xs font-medium text-[#E2E8F0]">
+                  Videoya Bölüm Başlıkları Göm (Sol Alt · Giriş {(chFadeInMs / 1000).toFixed(2)} sn / Çıkış {(chFadeOutMs / 1000).toFixed(2)} sn)
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#94A3B8]">
+                  {hasChaptersAvailable ? (
+                    <>
+                      {chapterTitles.length} bölüm başlığı hazır. Açık olduğunda pakete{' '}
+                      <span className="font-mono text-[#CBD5E1]">chapters.ass</span> eklenir ve{' '}
+                      <span className="font-mono text-[#CBD5E1]">render.py</span> tek geçişte sol alt
+                      köşeye yumuşak fade ile işler.
+                    </>
+                  ) : (
+                    <>
+                      Henüz bölüm başlığı yok. Ön Hazırlık Stüdyosu → 4. Bölüm Başlıkları sekmesinden
+                      Hydrogen ile otomatik bulabilir veya buradan hızlıca ekleyebilirsiniz.
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleQuickAddChapter}
+                className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+              >
+                <Plus className="h-3.5 w-3.5 text-[#D99B26]" />
+                <span>Bölüm Ekle</span>
+              </button>
+
+              {hasChaptersAvailable && (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={effectiveBurnChapters}
+                  onClick={() => onToggleChapterTitles(!burnChapterTitles)}
+                  className={`flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    effectiveBurnChapters
+                      ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#F1F5F9]'
+                      : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.2] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  <span>
+                    {effectiveBurnChapters
+                      ? `Bölüm Başlıkları Açık (${chapterTitles.length})`
+                      : 'Bölüm Başlıkları Kapalı'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {effectiveBurnChapters && (
+            <div className="space-y-3 border-t border-white/[0.06] pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#94A3B8]">
+                  {chapterTitles.slice(0, 5).map((ch, i) => (
+                    <span
+                      key={ch.id}
+                      className="rounded border border-white/[0.07] bg-[#131924] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]"
+                    >
+                      {formatMMSS(ch.startSec)} · {ch.title}
+                      {i === 4 && chapterTitles.length > 5 ? ` +${chapterTitles.length - 5}` : ''}
+                    </span>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowChapterStyleEditor((v) => !v)}
+                  className="flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                >
+                  <Palette className="h-3.5 w-3.5 text-[#D99B26]" />
+                  <span>Başlık Stili &amp; Fade</span>
+                  {showChapterStyleEditor ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {showChapterStyleEditor && (
+                <ChapterTitleStyleEditor
+                  style={chapterTitleStyle}
+                  onChange={onChangeChapterTitleStyle}
+                  onApplyDurationToAll={(sec) =>
+                    onChangeChapterTitles(chapterTitles.map((c) => ({ ...c, durationSec: sec })))
+                  }
+                  sampleEyebrow={chapterTitles[0]?.eyebrow || 'BÖLÜM 1'}
+                  sampleTitle={chapterTitles[0]?.title || 'İslam Öncesi Hicaz'}
+                  compact
+                />
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Optional Local Audio Filename Input (helpful when user uploaded SRT/TXT or wants silent video-only render) */}
         <div className="mt-5 flex flex-col justify-between gap-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/70 px-4 py-3 sm:flex-row sm:items-center">
           <div className="min-w-0">
@@ -437,8 +635,12 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               <span className="font-mono text-[#94A3B8]">render.py</span>
               {effectiveBurnSubtitles && (
                 <>
-                  {' '}
-                  ve <span className="font-mono text-[#94A3B8]">subtitles.srt</span>
+                  , <span className="font-mono text-[#94A3B8]">subtitles.srt</span>
+                </>
+              )}
+              {effectiveBurnChapters && (
+                <>
+                  , <span className="font-mono text-[#94A3B8]">chapters.ass</span>
                 </>
               )}{' '}
               dosyalarını ses ve görsellerinizin olduğu klasöre bırakıp{' '}
@@ -520,6 +722,20 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
               >
                 <Subtitles className="h-3.5 w-3.5 text-[#D99B26]" />
                 <span>subtitles.srt</span>
+              </button>
+            )}
+            {effectiveBurnChapters && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('chapters')}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  currentTab === 'chapters'
+                    ? 'bg-[#1A2230] text-[#F1F5F9]'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
+                <span>chapters.ass</span>
               </button>
             )}
           </div>

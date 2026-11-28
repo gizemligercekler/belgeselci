@@ -19,8 +19,11 @@ import {
   Subtitles,
   RefreshCw,
   AlertCircle,
+  Bookmark,
 } from 'lucide-react';
 import {
+  ChapterTitleEntry,
+  ChapterTitleStyleConfig,
   FIXED_DISSOLVE_SEC,
   SubtitleStyleConfig,
   TimelineScene,
@@ -37,6 +40,11 @@ import { segmentsToSrt } from '../utils/mediaUtils';
 import { downloadTextFile } from '../utils/exportBundle';
 import { RetryNotice } from '../services/editorApi';
 import { getSubtitlePreviewPresentation } from './SubtitleStyleEditor';
+import {
+  ChapterTitleVisual,
+  evalChapterTitleAtTime,
+  getChapterFadeTiming,
+} from './ChapterTitleStyleEditor';
 
 interface Step2TimelineProps {
   audioFileName: string;
@@ -46,6 +54,9 @@ interface Step2TimelineProps {
   burnSubtitles: boolean;
   subtitleStyle: SubtitleStyleConfig;
   subtitleSourceLabel?: string;
+  burnChapterTitles: boolean;
+  chapterTitles: ChapterTitleEntry[];
+  chapterTitleStyle: ChapterTitleStyleConfig;
   alignmentModelUsed: string;
   isRealigning: boolean;
   realignRetryNotice: RetryNotice | null;
@@ -56,6 +67,7 @@ interface Step2TimelineProps {
   images: UploadedImage[];
   onChangeZoomSpeed: (nextSpeed: number) => void;
   onToggleSubtitles: (enabled: boolean) => void;
+  onToggleChapterTitles: (enabled: boolean) => void;
   onRealignWithHydrogen: () => void;
   onAdjustSceneDuration: (sceneIndex: number, newDurationSec: number) => void;
   onToggleZoomDirection: (sceneIndex: number) => void;
@@ -105,6 +117,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   burnSubtitles,
   subtitleStyle,
   subtitleSourceLabel,
+  burnChapterTitles,
+  chapterTitles,
+  chapterTitleStyle,
   alignmentModelUsed,
   isRealigning,
   realignRetryNotice,
@@ -115,6 +130,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   images,
   onChangeZoomSpeed,
   onToggleSubtitles,
+  onToggleChapterTitles,
   onRealignWithHydrogen,
   onAdjustSceneDuration,
   onToggleZoomDirection,
@@ -318,6 +334,16 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     () => getSubtitlePreviewPresentation(subtitleStyle, isFullscreen ? 1.45 : 1.0),
     [subtitleStyle, isFullscreen]
   );
+
+  const { fadeInMs: chapterFadeInMs, fadeOutMs: chapterFadeOutMs } = useMemo(
+    () => getChapterFadeTiming(chapterTitleStyle),
+    [chapterTitleStyle]
+  );
+
+  const activeChapterOverlay = useMemo(() => {
+    if (!burnChapterTitles || chapterTitles.length === 0) return null;
+    return evalChapterTitleAtTime(chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs);
+  }, [burnChapterTitles, chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs]);
 
   const handleStepScene = useCallback(
     (delta: number) => {
@@ -696,6 +722,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 )}
               </button>
 
+              {/* Lower-Left Documentary Chapter Title Overlay (All 6 modern styles + independent <1s fade-in/out) */}
+              {activeChapterOverlay && activeChapterOverlay.opacity > 0.005 && (
+                <div
+                  className="pointer-events-none absolute bottom-5 left-5 max-w-[78%] sm:bottom-7 sm:left-7"
+                  style={{ opacity: activeChapterOverlay.opacity }}
+                >
+                  <ChapterTitleVisual
+                    style={chapterTitleStyle}
+                    eyebrow={activeChapterOverlay.entry.eyebrow}
+                    title={activeChapterOverlay.entry.title}
+                    scaleFactor={isFullscreen ? 1.4 : 1.0}
+                  />
+                </div>
+              )}
+
               {/* Optional Live Synchronized Turkish Subtitles (Matches render.py styling) */}
               {burnSubtitles && activeSubtitleText && (
                 <div
@@ -710,8 +751,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </div>
               )}
 
-              {/* Non-subtitle Bottom Excerpt Hint (only shown when subtitles are OFF and not fullscreen) */}
-              {!burnSubtitles && !isFullscreen && activeScene && (
+              {/* Non-subtitle Bottom Excerpt Hint (only shown when subtitles & chapter title are OFF and not fullscreen) */}
+              {!burnSubtitles && !activeChapterOverlay && !isFullscreen && activeScene && (
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent px-4 pb-3 pt-8">
                   <p className="truncate text-xs text-[#CBD5E1]/90">
                     {activeScene.matchedExcerpt}
@@ -779,7 +820,28 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Optional Chapter Title Toggle (Lower-Left Fade Box) */}
+                {chapterTitles.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleChapterTitles(!burnChapterTitles)}
+                    title="Sol alt köşedeki bölüm başlıklarını canlı önizleme ve dışa aktarımda aç/kapat"
+                    className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      burnChapterTitles
+                        ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#F1F5F9]'
+                        : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.18] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    <Bookmark
+                      className={`h-3.5 w-3.5 ${burnChapterTitles ? 'text-[#D99B26]' : ''}`}
+                    />
+                    <span>
+                      Bölüm Başlığı: {burnChapterTitles ? `Açık (${chapterTitles.length})` : 'Kapalı'}
+                    </span>
+                  </button>
+                )}
+
                 {/* Optional Subtitle Toggle (Live Preview + Render Export) */}
                 <button
                   type="button"

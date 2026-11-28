@@ -1,4 +1,5 @@
 import {
+  ChapterTitleEntry,
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
@@ -821,13 +822,17 @@ export async function extractDialogueSubtitlesWithHydrogen(
       );
       if (isDuplicate) continue;
 
+      const kind: DialogueSubtitleKind =
+        item.kind === 'ayet' || item.kind === 'alinti' ? item.kind : 'diyalog';
+      const cleanedSource = String(item.source || '').trim();
+
       allEntries.push({
         id: `dsub-${Date.now()}-${allEntries.length}-${Math.random().toString(36).slice(2, 6)}`,
         startSec,
         endSec,
-        source: String(item.source || '').trim() || 'Konuşmacı',
+        source: cleanedSource || (kind === 'diyalog' ? 'Konuşmacı' : ''),
         text,
-        kind: item.kind === 'ayet' || item.kind === 'alinti' ? item.kind : 'diyalog',
+        kind,
       });
     }
 
@@ -842,5 +847,95 @@ export async function extractDialogueSubtitlesWithHydrogen(
   return {
     entries: allEntries,
     modelUsed: lastModelUsed,
+  };
+}
+
+export interface ChapterTitleProgress {
+  message: string;
+}
+
+/**
+ * Detects major thematic chapter transitions across the documentary transcript using
+ * Free Tier Gemini 4 Hydrogen and returns concise Turkish lower-left chapter titles
+ * anchored to exact Deepgram segment timestamps.
+ */
+export async function extractChapterTitlesWithHydrogen(
+  transcriptSegments: TranscriptSegment[],
+  totalDurationSec: number,
+  settings: EditorSettings,
+  options?: ApiCallOptions & {
+    defaultDurationSec?: number;
+    onProgress?: (progress: ChapterTitleProgress) => void;
+  }
+): Promise<{ chapters: ChapterTitleEntry[]; modelUsed: string }> {
+  if (transcriptSegments.length === 0) {
+    throw new Error('Bölüm başlıkları çıkarmak için önce transkript çıkarılmalı veya .SRT yüklenmelidir.');
+  }
+
+  const maxSegEnd = transcriptSegments.reduce((m, s) => Math.max(m, s.endSec), 0);
+  const effectiveTotal = round2(Math.max(2, totalDurationSec || maxSegEnd));
+  const defaultDurationSec = Math.max(3, Math.min(15, options?.defaultDurationSec ?? 7));
+
+  options?.onProgress?.({
+    message: 'Gemini 4 Hydrogen belgeseldeki ana bölüm geçişlerini tespit ediyor...',
+  });
+
+  const indexedSegments = transcriptSegments.map((seg, idx) => ({
+    idx: idx + 1,
+    startSec: seg.startSec,
+    endSec: seg.endSec,
+    text: seg.text,
+  }));
+
+  const modelChain = buildAlignmentModelChain('gemini-4-hydrogen');
+  const { data, usedModelIndex } = await sendWithModelFailover<{
+    chapters: Array<{
+      startSec: number;
+      durationSec: number;
+      eyebrow?: string;
+      title: string;
+    }>;
+    modelUsed?: string;
+  }>(
+    '/api/extract-chapter-titles',
+    modelChain,
+    0,
+    (modelName) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (settings.customApiKey.trim()) {
+        headers['x-gemini-api-key'] = settings.customApiKey.trim();
+      }
+      return {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          indexedSegments,
+          totalDurationSec: effectiveTotal,
+          defaultDurationSec,
+          model: modelName,
+        }),
+      };
+    },
+    'Bölüm geçişi tespiti',
+    options
+  );
+
+  const rawChapters = Array.isArray(data.chapters) ? data.chapters : [];
+  const chapters: ChapterTitleEntry[] = rawChapters
+    .map((ch, idx) => ({
+      id: `ch-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      startSec: round2(Math.max(0, Number(ch.startSec) || 0)),
+      durationSec: round2(Math.max(2, Math.min(15, Number(ch.durationSec) || defaultDurationSec))),
+      eyebrow: String(ch.eyebrow || '').trim(),
+      title: String(ch.title || '').trim(),
+    }))
+    .filter((ch) => ch.title.length > 0)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  return {
+    chapters,
+    modelUsed: data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-hydrogen',
   };
 }

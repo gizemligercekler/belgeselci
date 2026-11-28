@@ -81,6 +81,54 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyleConfig = {
   includeSourcePrefix: true,
 };
 
+export interface ChapterTitleEntry {
+  id: string;
+  startSec: number; // Exact chapter transition timestamp in seconds
+  durationSec: number; // Total visible duration including fade-in & fade-out (e.g. 5.0s)
+  title: string; // Main chapter title (e.g. "Babil'in Yükselişi")
+  eyebrow?: string; // Optional short eyebrow label (e.g. "BÖLÜM 1" or "M.Ö. 605")
+}
+
+export type ChapterTitleVariant =
+  | 'sol_serit'
+  | 'alt_cizgi'
+  | 'etiket_rozet'
+  | 'sinematik_cerceve'
+  | 'minimal_saf'
+  | 'vurgulu_blok';
+
+export interface ChapterTitleStyleConfig {
+  variant: ChapterTitleVariant;
+  fontName: SubtitleFontFamily;
+  fontSize: number; // Logical px at 1080p (22..44)
+  bold: boolean;
+  italic: boolean;
+  textColor: string; // Hex color
+  accentColor: string; // Eyebrow / accent bar / badge color
+  backgroundColor: string; // Box fill hex color
+  backgroundOpacity: number; // 0..100
+  fadeInMs: number; // Fade-in (ortaya çıkış) duration in ms (150..950ms, strictly < 1s)
+  fadeOutMs: number; // Fade-out (kaybolma) duration in ms (150..950ms, strictly < 1s)
+  fadeMs?: number; // Legacy fallback from earlier saved prefs
+  defaultDurationSec: number; // Default on-screen duration (3..15s, default 7s)
+}
+
+export const DEFAULT_CHAPTER_TITLE_STYLE: ChapterTitleStyleConfig = {
+  variant: 'sol_serit',
+  fontName: 'Georgia',
+  fontSize: 32,
+  bold: true,
+  italic: false,
+  textColor: '#FEF3C7',
+  accentColor: '#D99B26',
+  backgroundColor: '#0B0F17',
+  backgroundOpacity: 82,
+  fadeInMs: 550,
+  fadeOutMs: 650,
+  fadeMs: 600,
+  defaultDurationSec: 7,
+};
+
 export interface TimelineScene {
   id: string;
   orderNumber: number;
@@ -131,6 +179,29 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   customApiKey: '',
 };
 
+export interface PlanPreferences {
+  maxSceneSec: number;
+  targetScenesChoice: number;
+  styleDirection: string;
+}
+
+export const DEFAULT_PLAN_PREFERENCES: PlanPreferences = {
+  maxSceneSec: 60,
+  targetScenesChoice: 0,
+  styleDirection: '',
+};
+
+export interface PersistedUserPreferences {
+  zoomSpeedPerSec: number;
+  burnSubtitles: boolean;
+  subtitleSourceMode: SubtitleSourceMode;
+  subtitleStyle: SubtitleStyleConfig;
+  burnChapterTitles: boolean;
+  chapterTitleStyle: ChapterTitleStyleConfig;
+  settings: EditorSettings;
+  planPrefs: PlanPreferences;
+}
+
 export interface PersistedSession {
   audioFileName: string;
   totalAudioDuration: number;
@@ -139,6 +210,9 @@ export interface PersistedSession {
   subtitleSourceMode?: SubtitleSourceMode;
   subtitleStyle?: SubtitleStyleConfig;
   selectiveSubtitles?: DialogueSubtitleEntry[];
+  burnChapterTitles?: boolean;
+  chapterTitleStyle?: ChapterTitleStyleConfig;
+  chapterTitles?: ChapterTitleEntry[];
   alignmentModelUsed: string;
   transcriptSegments: TranscriptSegment[];
   scenes: TimelineScene[];

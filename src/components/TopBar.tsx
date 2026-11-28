@@ -110,15 +110,15 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           {/* Right: Quiet Actions */}
           <div className="flex shrink-0 items-center gap-2">
-            {hasAnyData && activeView === 'editor' && (
+            {hasAnyData && (
               <button
                 type="button"
                 onClick={onResetSession}
-                title="Mevcut kurguyu temizle ve yeni kurgu başlat"
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-transparent px-2.5 py-1.5 text-xs font-medium text-[#94A3B8] transition-colors hover:border-white/[0.15] hover:bg-white/[0.04] hover:text-[#F1F5F9]"
+                title="Tüm çalışma verilerini (Transkript, Plan, Başlıklar, Kurgu) temizle — stil ve renk ayarlarınız korunur"
+                className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.1] bg-transparent px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/40 hover:bg-rose-500/10 hover:text-rose-200"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Yeni Kurgu</span>
+                <span className="hidden sm:inline">Her Şeyi Temizle</span>
               </button>
             )}
             <button

@@ -1556,6 +1556,259 @@ Yukarıdaki transkript içinden YALNIZCA doğrudan diyalogları, karşılıklı 
     }
   });
 
+  /**
+   * POST /api/extract-chapter-titles
+   * Uses Free Tier gemini-4-hydrogen to detect major thematic chapter/section transitions
+   * across a documentary transcript and generate concise Turkish chapter titles anchored
+   * to exact Deepgram segment timestamps.
+   */
+  app.post('/api/extract-chapter-titles', async (req, res) => {
+    try {
+      const apiKey = resolveGeminiKey(req);
+      if (!apiKey) {
+        res.status(401).json({
+          error:
+            'Gemini API anahtarı bulunamadı. Ayarlar penceresinden anahtar girin veya sunucu GEMINI_API_KEY değişkenini tanımlayın.',
+        });
+        return;
+      }
+
+      const {
+        indexedSegments = [],
+        totalDurationSec = 0,
+        defaultDurationSec = 5,
+        model = 'gemini-4-hydrogen',
+      } = req.body as {
+        indexedSegments?: Array<{ idx: number; startSec: number; endSec: number; text: string }>;
+        totalDurationSec?: number;
+        defaultDurationSec?: number;
+        model?: string;
+      };
+
+      if (!Array.isArray(indexedSegments) || indexedSegments.length === 0) {
+        res.status(400).json({ error: 'Bölüm başlığı çıkarılacak transkript boş.' });
+        return;
+      }
+
+      const segByIdx = new Map<number, { idx: number; startSec: number; endSec: number; text: string }>();
+      for (const s of indexedSegments) {
+        if (s && Number.isFinite(Number(s.idx))) {
+          segByIdx.set(Number(s.idx), {
+            idx: Number(s.idx),
+            startSec: Number(s.startSec) || 0,
+            endSec: Number(s.endSec) || 0,
+            text: String(s.text || '').trim(),
+          });
+        }
+      }
+
+      // NEVER merge segments (stride=1 always) so Hydrogen sees exact per-segment timestamps
+      // and cannot jump 6-10 seconds early onto the previous segment's start time.
+      const compactLines: string[] = [];
+      for (let i = 0; i < indexedSegments.length; i++) {
+        const seg = indexedSegments[i];
+        const cleanText = String(seg.text || '').trim();
+        if (!cleanText) continue;
+        compactLines.push(
+          `[#${seg.idx} | ${Number(seg.startSec).toFixed(2)}s-${Number(seg.endSec).toFixed(2)}s | ${formatMMSS(Number(seg.startSec))}] ${cleanText}`
+        );
+      }
+
+      const safeDur = Math.max(
+        1,
+        Number(totalDurationSec) || indexedSegments[indexedSegments.length - 1].endSec
+      );
+      const safeDefaultVisDur = Math.max(3, Math.min(15, Number(defaultDurationSec) || 7));
+
+      const minChapters = safeDur < 180 ? 2 : safeDur < 900 ? 3 : 5;
+      const maxChapters = safeDur < 180 ? 5 : safeDur < 900 ? 8 : safeDur < 2400 ? 12 : 16;
+
+      const systemInstruction = `Sen ödüllü bir Türkçe tarih belgeseli yönetmeni ve kurgu uzmanısın.
+Görevin, zaman damgalı belgesel transkriptini baştan sona inceleyerek anlatıda konunun, dönemin, mekânın veya ana olayın değiştiği gerçek BÖLÜM GEÇİŞLERİNİ tespit etmek ve her bölüm geçişi için sol altta çıkacak kısa, vurucu bir Türkçe bölüm başlığı yazmaktır.
+
+KURALLAR:
+1. BÖLÜM SAYISI: Toplam süreye (${formatMMSS(safeDur)}) uygun olarak yalnızca ${minChapters} ile ${maxChapters} arasında ANA bölüm geçişi belirle. Her küçük cümle veya paragraf için bölüm uydurma; sadece izleyiciye "şimdi yeni bir bölüme / döneme / olaya geçiyoruz" hissi veren gerçek dönüm noktalarını seç!
+2. ÇOK HASSAS ZAMANLAMA (EN KRİTİK KURAL — ASLA ERKEN BAŞLATMA!):
+   - Önceki konunun kapanış cümlesini, özet cümlesini veya 5–10 saniye öncesindeki hazırlık cümlesini KESİNLİKLE seçme!
+   - Yeni bölüm başlığı, anlatıcının YENİ KONUYA / YENİ DÖNEME / YENİ OLAYA gerçekten geçtiği İLK CÜMLENİN başladığı tam saniyede çıkmalıdır.
+   - "segmentIdx" alanına yeni bölüm cümlesinin başladığı TAM #idx numarasını yaz.
+   - "triggerPhrase" alanına, yeni bölümü açan o cümlenin transkriptte birebir geçen İLK 3–6 KELİMESİNİ aynen kopyala (hiç kelime değiştirme!).
+   - Eğer bir segmentin ilk kısmı önceki konunun bitişi, ikinci kısmı yeni konunun başlangıcı ise: "startSec" değerini o segment içinde yeni cümlenin başladığı yaklaşık saniye olarak ver; asla eski cümle bitmeden 6-7 saniye erken başlatma! Şüphede kalırsan önceki segment yerine yeni konunun net başladığı segmenti seç.
+   - İlk bölüm başlığı belgeselin açılış cümlesinin başladığı saniyede yer alabilir.
+3. BAŞLIK FORMATI ("title"):
+   - Çok kısa, güçlü, sinematik belgesel başlığı olsun: 2–5 kelime (en fazla ~36 karakter).
+   - Nokta ile bitirme, tırnak işareti kullanma.
+   - Örnekler: "Çölün Sessizliği", "Babil'in Yükselişi", "Büyük Kuşatma", "Sürgün Yılları", "Tapınağın Yeniden İnşası".
+4. ÜST ETİKET ("eyebrow"):
+   - Kısa ve şık bir üst etiket ver: örneğin "BÖLÜM 1", "BÖLÜM 2" (veya belirgin bir tarih varsa "BÖLÜM 2 · M.Ö. 586").
+5. SIRALAMA: Kronolojik sırada olsun ve iki bölüm geçişi arasında anlamlı bir süre bulunsun.`;
+
+      const prompt = `BELGESEL TOPLAM SÜRESİ: ${formatMMSS(safeDur)} (${safeDur.toFixed(1)} saniye)
+
+ZAMAN DAMGALI TRANSKRİPT (HER SATIR BİREBİR SEGMENT):
+${compactLines.join('\n')}
+
+Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}–${maxChapters} adet) kronolojik JSON dizisi olarak döndür. Her bölüm için yeni konuyu açan TAM segmentIdx, transkriptten birebir kopyalanmış triggerPhrase (ilk 3-6 kelime) ve hassas startSec değerini ver — asla önceki konunun içine 5-7 saniye erken düşme!`;
+
+      const ai = createGenAIClient(apiKey);
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                segmentIdx: {
+                  type: Type.INTEGER,
+                  description: 'Exact #idx of the transcript segment where the NEW chapter sentence actually starts (never the previous closing segment).',
+                },
+                startSec: {
+                  type: Type.NUMBER,
+                  description: 'Precise start timestamp in seconds right where the new chapter sentence begins inside segmentIdx.',
+                },
+                triggerPhrase: {
+                  type: Type.STRING,
+                  description: 'Exact verbatim first 3-6 words of the sentence in the transcript that starts this new chapter.',
+                },
+                eyebrow: {
+                  type: Type.STRING,
+                  description: 'Short uppercase Turkish chapter eyebrow label (e.g. "BÖLÜM 1" or "BÖLÜM 2 · M.Ö. 586").',
+                },
+                title: {
+                  type: Type.STRING,
+                  description: 'Concise, evocative Turkish chapter title (2-5 words, max ~36 chars, no trailing period).',
+                },
+              },
+              required: ['segmentIdx', 'startSec', 'triggerPhrase', 'eyebrow', 'title'],
+            },
+          },
+        },
+      });
+
+      const rawText = (response.text ?? '[]')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+
+      const parsed = JSON.parse(rawText) as Array<{
+        segmentIdx?: number;
+        startSec?: number;
+        triggerPhrase?: string;
+        eyebrow?: string;
+        title?: string;
+      }>;
+
+      const rawItems = Array.isArray(parsed) ? parsed : [];
+      const minGapSec = safeDur < 240 ? 12 : 35;
+
+      const normalizeForMatch = (txt: string): string =>
+        txt
+          .toLocaleLowerCase('tr-TR')
+          .replace(/[^a-zçğıöşü0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      // Locate triggerPhrase inside the chosen segment or adjacent (+1/+2/-1) segments
+      // to pin the exact word-interpolated start timestamp (< 0.5s precision!).
+      const resolvePreciseStartSec = (
+        segIdx: number,
+        rawStartSec: number,
+        triggerPhrase: string
+      ): number => {
+        const needle = normalizeForMatch(triggerPhrase);
+        const needleWords = needle.split(' ').filter((w) => w.length >= 2);
+        const searchKey = needleWords.slice(0, 4).join(' ');
+
+        // Prefer exact segment, then +1, +2 (catches Hydrogen picking 1 segment early!), then -1
+        const candidateIndices = [segIdx, segIdx + 1, segIdx + 2, segIdx - 1];
+        if (searchKey.length >= 5) {
+          for (const cIdx of candidateIndices) {
+            const cSeg = segByIdx.get(cIdx);
+            if (!cSeg || !cSeg.text) continue;
+            const hay = normalizeForMatch(cSeg.text);
+            const pos = hay.indexOf(searchKey);
+            if (pos >= 0) {
+              const segDur = Math.max(0.2, cSeg.endSec - cSeg.startSec);
+              // If the trigger phrase is near the very start of the segment, snap cleanly to seg.startSec
+              if (pos <= 8 || hay.length <= 12) {
+                return cSeg.startSec;
+              }
+              // Mid-segment sentence boundary: interpolate proportionally so we never fire early during the previous sentence!
+              const frac = Math.min(0.92, pos / Math.max(1, hay.length));
+              return Number((cSeg.startSec + frac * segDur).toFixed(2));
+            }
+          }
+        }
+
+        const seg = segByIdx.get(segIdx);
+        if (seg) {
+          if (Number.isFinite(rawStartSec) && rawStartSec >= seg.startSec && rawStartSec <= seg.endSec) {
+            return Number(rawStartSec.toFixed(2));
+          }
+          return seg.startSec;
+        }
+        return Number.isFinite(rawStartSec) ? Math.max(0, Math.min(safeDur - 2, rawStartSec)) : 0;
+      };
+
+      const chapters: Array<{
+        startSec: number;
+        durationSec: number;
+        eyebrow: string;
+        title: string;
+      }> = [];
+
+      for (const item of rawItems) {
+        const title = String(item?.title || '')
+          .replace(/^["“”'\s]+|["“”'.\s]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!title) continue;
+
+        const sSec = resolvePreciseStartSec(
+          Number(item.segmentIdx),
+          Number(item.startSec),
+          String(item.triggerPhrase || '')
+        );
+
+        const eyebrow = String(item?.eyebrow || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        chapters.push({
+          startSec: Number(Math.max(0, Math.min(safeDur - 1, sSec)).toFixed(2)),
+          durationSec: safeDefaultVisDur,
+          eyebrow,
+          title,
+        });
+      }
+
+      chapters.sort((a, b) => a.startSec - b.startSec);
+
+      const deduped: typeof chapters = [];
+      for (const ch of chapters) {
+        const prev = deduped[deduped.length - 1];
+        if (prev && ch.startSec - prev.startSec < minGapSec) continue;
+        deduped.push(ch);
+      }
+
+      res.json({ chapters: deduped, modelUsed: model });
+    } catch (err) {
+      const parsedErr = parseErrorStatus(err);
+      console.error('[/api/extract-chapter-titles] error:', parsedErr.upstreamStatus, parsedErr.code, parsedErr.message);
+      res.status(parsedErr.httpStatus).json({
+        error: parsedErr.message,
+        code: parsedErr.code,
+        upstreamStatus: parsedErr.upstreamStatus,
+        retryable: parsedErr.retryable,
+      });
+    }
+  });
+
   // Always return JSON for /api middleware errors (e.g. PayloadTooLargeError / invalid JSON)
   app.use(
     '/api',

@@ -19,12 +19,16 @@ import {
   Plus,
   Trash2,
   Palette,
+  Bookmark,
 } from 'lucide-react';
 import {
+  ChapterTitleEntry,
+  ChapterTitleStyleConfig,
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
   GeneratedScenePlanItem,
+  PlanPreferences,
   SubtitleStyleConfig,
   TranscriptSegment,
 } from '../types/editor';
@@ -39,9 +43,11 @@ import {
   segmentsToSrt,
 } from '../utils/mediaUtils';
 import { formatMMSS } from '../utils/timelineMath';
-import { downloadTextFile } from '../utils/exportBundle';
+import { downloadTextFile, generateChaptersAss } from '../utils/exportBundle';
 import {
+  ChapterTitleProgress,
   DialogueSubtitleProgress,
+  extractChapterTitlesWithHydrogen,
   extractDialogueSubtitlesWithHydrogen,
   generateScenePlanWithHydrogen,
   RetryNotice,
@@ -50,12 +56,48 @@ import {
   transcribeAudioInChunks,
 } from '../services/editorApi';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
+import {
+  ChapterTitleStyleEditor,
+  getChapterFadeTiming,
+} from './ChapterTitleStyleEditor';
+
+export const PREPROD_STORAGE_KEY = 'belgesel_on_hazirlik_v1';
+
+interface PersistedPreprodState {
+  sourceLabel?: string;
+  audioDuration?: number;
+  segments?: TranscriptSegment[];
+  scenePlan?: GeneratedScenePlanItem[];
+  planModelUsed?: string;
+  selectiveEntries?: DialogueSubtitleEntry[];
+  selectiveModelUsed?: string;
+  chapterEntries?: ChapterTitleEntry[];
+  chapterModelUsed?: string;
+  activeRightTab?: 'transcript' | 'plan' | 'selective' | 'chapters';
+}
+
+function loadPreprodState(): PersistedPreprodState | null {
+  try {
+    const raw = window.localStorage.getItem(PREPROD_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as PersistedPreprodState;
+  } catch {
+    return null;
+  }
+}
 
 interface StandaloneTranscriberProps {
   settings: EditorSettings;
   hasDeepgramKey: boolean;
   subtitleStyle: SubtitleStyleConfig;
+  chapterTitleStyle: ChapterTitleStyleConfig;
+  planPrefs: PlanPreferences;
+  resetNonce: number;
+  onHasDataChange: (hasData: boolean) => void;
+  onRequestClearAll: () => void;
   onChangeSubtitleStyle: (next: SubtitleStyleConfig) => void;
+  onChangeChapterTitleStyle: (next: ChapterTitleStyleConfig) => void;
+  onChangePlanPrefs: (next: PlanPreferences) => void;
   onOpenSettings: () => void;
   onUseTranscriptInEditor: (
     segments: TranscriptSegment[],
@@ -64,7 +106,8 @@ interface StandaloneTranscriberProps {
     durationSec: number,
     generatedPlan?: GeneratedScenePlanItem[],
     planFileName?: string,
-    selectiveSubtitles?: DialogueSubtitleEntry[]
+    selectiveSubtitles?: DialogueSubtitleEntry[],
+    chapterTitles?: ChapterTitleEntry[]
   ) => void;
 }
 
@@ -76,21 +119,37 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   settings,
   hasDeepgramKey,
   subtitleStyle,
+  chapterTitleStyle,
+  planPrefs,
+  resetNonce,
+  onHasDataChange,
+  onRequestClearAll,
   onChangeSubtitleStyle,
+  onChangeChapterTitleStyle,
+  onChangePlanPrefs,
   onOpenSettings,
   onUseTranscriptInEditor,
 }) => {
+  const initialSavedRef = useRef<PersistedPreprodState | null>(null);
+  if (initialSavedRef.current === null) {
+    initialSavedRef.current = loadPreprodState() ?? {};
+  }
+  const initialSaved = initialSavedRef.current;
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const srtInputRef = useRef<HTMLInputElement>(null);
   const audioElRef = useRef<HTMLAudioElement>(null);
   const transcribeAbortRef = useRef<AbortController | null>(null);
   const planAbortRef = useRef<AbortController | null>(null);
   const selectiveAbortRef = useRef<AbortController | null>(null);
+  const chapterAbortRef = useRef<AbortController | null>(null);
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
-  const [audioDuration, setAudioDuration] = useState<number>(0);
-  const [sourceLabel, setSourceLabel] = useState<string>('');
+  const [audioDuration, setAudioDuration] = useState<number>(
+    typeof initialSaved.audioDuration === 'number' ? initialSaved.audioDuration : 0
+  );
+  const [sourceLabel, setSourceLabel] = useState<string>(initialSaved.sourceLabel || '');
   const [dragOver, setDragOver] = useState(false);
 
   // Deepgram transcription state
@@ -99,24 +158,38 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const [retryNotice, setRetryNotice] = useState<RetryNotice | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Transcript viewer state
-  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
-  const [activeRightTab, setActiveRightTab] = useState<'transcript' | 'plan' | 'selective'>('transcript');
+  // Transcript viewer state (hydrated from localStorage so refresh never wipes work!)
+  const [segments, setSegments] = useState<TranscriptSegment[]>(
+    Array.isArray(initialSaved.segments) ? initialSaved.segments : []
+  );
+  const [activeRightTab, setActiveRightTab] = useState<
+    'transcript' | 'plan' | 'selective' | 'chapters'
+  >(
+    initialSaved.activeRightTab === 'plan' ||
+      initialSaved.activeRightTab === 'selective' ||
+      initialSaved.activeRightTab === 'chapters'
+      ? initialSaved.activeRightTab
+      : 'transcript'
+  );
   const [viewMode, setViewMode] = useState<'timed' | 'plain'>('timed');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedType, setCopiedType] = useState<string | null>(null);
   const [currentPlaySec, setCurrentPlaySec] = useState<number>(-1);
 
-  // Hydrogen Scene Plan + 16:9 2K Image Prompts state
-  const [styleDirection, setStyleDirection] = useState('');
-  const [targetScenesChoice, setTargetScenesChoice] = useState<number>(0); // 0 = auto
-  const [maxSceneSec, setMaxSceneSec] = useState<number>(60); // hard ceiling per image (default 60s)
+  // Hydrogen Scene Plan + 16:9 2K Image Prompts state (persisted via planPrefs)
+  const { styleDirection, targetScenesChoice, maxSceneSec } = planPrefs;
+  const setStyleDirection = (val: string) => onChangePlanPrefs({ ...planPrefs, styleDirection: val });
+  const setTargetScenesChoice = (val: number) =>
+    onChangePlanPrefs({ ...planPrefs, targetScenesChoice: val });
+  const setMaxSceneSec = (val: number) => onChangePlanPrefs({ ...planPrefs, maxSceneSec: val });
   const [isGeneratingPlan, setIsGeneratingPlan] = useState(false);
   const [planProgress, setPlanProgress] = useState<ScenePlanProgress | null>(null);
   const [planRetryNotice, setPlanRetryNotice] = useState<RetryNotice | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
-  const [scenePlan, setScenePlan] = useState<GeneratedScenePlanItem[]>([]);
-  const [planModelUsed, setPlanModelUsed] = useState<string>('');
+  const [scenePlan, setScenePlan] = useState<GeneratedScenePlanItem[]>(
+    Array.isArray(initialSaved.scenePlan) ? initialSaved.scenePlan : []
+  );
+  const [planModelUsed, setPlanModelUsed] = useState<string>(initialSaved.planModelUsed || '');
   const [planViewMode, setPlanViewMode] = useState<'cards' | 'txt'>('cards');
   const [planSearchQuery, setPlanSearchQuery] = useState('');
 
@@ -125,12 +198,30 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const [selectiveProgress, setSelectiveProgress] = useState<DialogueSubtitleProgress | null>(null);
   const [selectiveRetryNotice, setSelectiveRetryNotice] = useState<RetryNotice | null>(null);
   const [selectiveError, setSelectiveError] = useState<string | null>(null);
-  const [selectiveEntries, setSelectiveEntries] = useState<DialogueSubtitleEntry[]>([]);
-  const [selectiveModelUsed, setSelectiveModelUsed] = useState<string>('');
+  const [selectiveEntries, setSelectiveEntries] = useState<DialogueSubtitleEntry[]>(
+    Array.isArray(initialSaved.selectiveEntries) ? initialSaved.selectiveEntries : []
+  );
+  const [selectiveModelUsed, setSelectiveModelUsed] = useState<string>(
+    initialSaved.selectiveModelUsed || ''
+  );
   const [selectiveViewMode, setSelectiveViewMode] = useState<'edit' | 'srt' | 'style'>('edit');
   const [selectiveTimeDrafts, setSelectiveTimeDrafts] = useState<
     Record<string, { start?: string; end?: string }>
   >({});
+
+  // Hydrogen Documentary Chapter Titles (Lower-Left Box + <1s Fade) state
+  const [isExtractingChapters, setIsExtractingChapters] = useState(false);
+  const [chapterProgress, setChapterProgress] = useState<ChapterTitleProgress | null>(null);
+  const [chapterRetryNotice, setChapterRetryNotice] = useState<RetryNotice | null>(null);
+  const [chapterError, setChapterError] = useState<string | null>(null);
+  const [chapterEntries, setChapterEntries] = useState<ChapterTitleEntry[]>(
+    Array.isArray(initialSaved.chapterEntries) ? initialSaved.chapterEntries : []
+  );
+  const [chapterModelUsed, setChapterModelUsed] = useState<string>(
+    initialSaved.chapterModelUsed || ''
+  );
+  const [chapterViewMode, setChapterViewMode] = useState<'edit' | 'style'>('edit');
+  const [chapterTimeDrafts, setChapterTimeDrafts] = useState<Record<string, string>>({});
 
   const audioUrlRef = useRef<string | null>(null);
   audioUrlRef.current = audioObjectUrl;
@@ -140,14 +231,70 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       transcribeAbortRef.current?.abort();
       planAbortRef.current?.abort();
       selectiveAbortRef.current?.abort();
+      chapterAbortRef.current?.abort();
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
     };
   }, []);
+
+  // Auto-save entire Pre-Production Studio workspace so browser reload NEVER wipes progress!
+  useEffect(() => {
+    const hasAnyStudioData = Boolean(
+      sourceLabel ||
+        segments.length > 0 ||
+        scenePlan.length > 0 ||
+        selectiveEntries.length > 0 ||
+        chapterEntries.length > 0
+    );
+    onHasDataChange(hasAnyStudioData);
+    try {
+      if (!hasAnyStudioData) {
+        window.localStorage.removeItem(PREPROD_STORAGE_KEY);
+      } else {
+        const payload: PersistedPreprodState = {
+          sourceLabel,
+          audioDuration,
+          segments,
+          scenePlan,
+          planModelUsed,
+          selectiveEntries,
+          selectiveModelUsed,
+          chapterEntries,
+          chapterModelUsed,
+          activeRightTab,
+        };
+        window.localStorage.setItem(PREPROD_STORAGE_KEY, JSON.stringify(payload));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    sourceLabel,
+    audioDuration,
+    segments,
+    scenePlan,
+    planModelUsed,
+    selectiveEntries,
+    selectiveModelUsed,
+    chapterEntries,
+    chapterModelUsed,
+    activeRightTab,
+    onHasDataChange,
+  ]);
+
+  // Listen to global "Her Şeyi Temizle" reset trigger from TopBar
+  const lastResetNonceRef = useRef(resetNonce);
+  useEffect(() => {
+    if (resetNonce !== lastResetNonceRef.current) {
+      lastResetNonceRef.current = resetNonce;
+      handleClearAll();
+    }
+  }, [resetNonce]);
 
   const handleLoadSrtFile = async (file: File) => {
     setErrorMessage(null);
     setPlanError(null);
     setSelectiveError(null);
+    setChapterError(null);
     try {
       const text = await file.text();
       const parsed = parseSrtToSegments(text);
@@ -165,6 +312,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       setPlanModelUsed('');
       setSelectiveEntries([]);
       setSelectiveModelUsed('');
+      setChapterEntries([]);
+      setChapterModelUsed('');
       setActiveRightTab('transcript');
     } catch {
       setErrorMessage('SRT dosyası okunamadı.');
@@ -180,6 +329,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setErrorMessage(null);
     setPlanError(null);
     setSelectiveError(null);
+    setChapterError(null);
     try {
       const { durationSec, objectUrl } = await readAudioDuration(file);
       if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
@@ -192,6 +342,8 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
       setPlanModelUsed('');
       setSelectiveEntries([]);
       setSelectiveModelUsed('');
+      setChapterEntries([]);
+      setChapterModelUsed('');
       setSearchQuery('');
       setPlanSearchQuery('');
       setCurrentPlaySec(-1);
@@ -205,6 +357,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     transcribeAbortRef.current?.abort();
     planAbortRef.current?.abort();
     selectiveAbortRef.current?.abort();
+    chapterAbortRef.current?.abort();
     if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
     setAudioFile(null);
     setAudioObjectUrl(null);
@@ -215,11 +368,14 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setPlanModelUsed('');
     setSelectiveEntries([]);
     setSelectiveModelUsed('');
+    setChapterEntries([]);
+    setChapterModelUsed('');
     setSearchQuery('');
     setPlanSearchQuery('');
     setErrorMessage(null);
     setPlanError(null);
     setSelectiveError(null);
+    setChapterError(null);
     setCurrentPlaySec(-1);
     setActiveRightTab('transcript');
   };
@@ -227,7 +383,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
-    if (isTranscribing || isGeneratingPlan) return;
+    if (isTranscribing || isGeneratingPlan || isExtractingSelective || isExtractingChapters) return;
     const file = e.dataTransfer.files?.[0];
     if (file) void handleSelectFile(file);
   };
@@ -448,6 +604,113 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     setSelectiveViewMode('edit');
   };
 
+  const handleExtractChapterTitles = async () => {
+    if (segments.length === 0) {
+      setChapterError('Önce ses dosyasından transkript çıkarın veya hazır bir .SRT dosyası yükleyin.');
+      return;
+    }
+
+    const effectiveDur =
+      audioDuration > 0
+        ? audioDuration
+        : segments.reduce((max, s) => Math.max(max, s.endSec), 0);
+
+    const controller = new AbortController();
+    chapterAbortRef.current = controller;
+
+    setIsExtractingChapters(true);
+    setChapterError(null);
+    setChapterRetryNotice(null);
+    setActiveRightTab('chapters');
+    setChapterViewMode('edit');
+
+    try {
+      const { chapters, modelUsed } = await extractChapterTitlesWithHydrogen(
+        segments,
+        effectiveDur,
+        settings,
+        {
+          defaultDurationSec: chapterTitleStyle.defaultDurationSec,
+          signal: controller.signal,
+          onProgress: (p) => setChapterProgress(p),
+          onRetryWait: (notice) => setChapterRetryNotice(notice),
+        }
+      );
+
+      if (controller.signal.aborted) return;
+
+      setChapterEntries(chapters);
+      setChapterModelUsed(modelUsed);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setChapterError('Bölüm başlığı taraması iptal edildi.');
+      } else {
+        setChapterError(
+          err instanceof Error
+            ? err.message
+            : 'Hydrogen ile bölüm başlıkları çıkarılırken bir hata oluştu.'
+        );
+      }
+    } finally {
+      setIsExtractingChapters(false);
+      setChapterProgress(null);
+      setChapterRetryNotice(null);
+      chapterAbortRef.current = null;
+    }
+  };
+
+  const handleUpdateChapterEntry = (
+    id: string,
+    patch: Partial<Omit<ChapterTitleEntry, 'id'>>
+  ) => {
+    setChapterEntries((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+    );
+  };
+
+  const handleCommitChapterTime = (id: string) => {
+    const draft = chapterTimeDrafts[id];
+    setChapterTimeDrafts((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (draft === undefined) return;
+    const parsed = parseFlexibleTimeSec(draft);
+    if (parsed === null) return;
+    const maxCap = Math.max(audioDuration, 86400);
+    const clamped = Math.max(0, Math.min(maxCap, parsed));
+    setChapterEntries((prev) =>
+      prev
+        .map((item) => (item.id === id ? { ...item, startSec: clamped } : item))
+        .sort((a, b) => a.startSec - b.startSec)
+    );
+  };
+
+  const handleDeleteChapterEntry = (id: string) => {
+    setChapterEntries((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleAddManualChapterEntry = () => {
+    const startSec =
+      currentPlaySec >= 0
+        ? Number(currentPlaySec.toFixed(2))
+        : chapterEntries.length > 0
+          ? Number((chapterEntries[chapterEntries.length - 1].startSec + 60).toFixed(2))
+          : 0;
+    const nextIndex = chapterEntries.length + 1;
+    const newEntry: ChapterTitleEntry = {
+      id: `chapter_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      startSec,
+      durationSec: chapterTitleStyle.defaultDurationSec,
+      eyebrow: `BÖLÜM ${nextIndex}`,
+      title: 'Yeni Bölüm Başlığı',
+    };
+    setChapterEntries((prev) => [...prev, newEntry].sort((a, b) => a.startSec - b.startSec));
+    setActiveRightTab('chapters');
+    setChapterViewMode('edit');
+  };
+
   const handleSeekTo = (sec: number) => {
     const el = audioElRef.current;
     if (!el) return;
@@ -560,6 +823,15 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     downloadTextFile(`${baseName}_promptlar.txt`, promptsOnlyTxt, 'text/plain;charset=utf-8');
   };
 
+  const handleDownloadChaptersAss = () => {
+    if (chapterEntries.length === 0) return;
+    downloadTextFile(
+      `${baseName}_bolum_basliklari.ass`,
+      generateChaptersAss(chapterEntries, chapterTitleStyle),
+      'text/plain;charset=utf-8'
+    );
+  };
+
   const transcribePercent =
     progress && progress.phase === 'transcribing' && progress.totalChunks > 0
       ? Math.round(((progress.currentChunk - 0.5) / progress.totalChunks) * 92)
@@ -579,7 +851,16 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
 
   const deepgramModel = settings.deepgramModel === 'nova-2' ? 'nova-2' : 'nova-3';
   const hasAnyDeepgramKey = Boolean(settings.deepgramApiKey.trim() || hasDeepgramKey);
-  const busy = isTranscribing || isGeneratingPlan || isExtractingSelective;
+  const { fadeInMs: chFadeInMs, fadeOutMs: chFadeOutMs } = getChapterFadeTiming(chapterTitleStyle);
+  const hasStudioWork = Boolean(
+    sourceLabel ||
+      segments.length > 0 ||
+      scenePlan.length > 0 ||
+      selectiveEntries.length > 0 ||
+      chapterEntries.length > 0
+  );
+  const busy =
+    isTranscribing || isGeneratingPlan || isExtractingSelective || isExtractingChapters;
 
   return (
     <div className="mx-auto max-w-[1220px] space-y-6 px-4 py-8 sm:px-6">
@@ -600,7 +881,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-[#94A3B8]">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-[#94A3B8]">
           <span>
             Transkript: <span className="font-mono text-[#E2E8F0]">Deepgram {deepgramModel}</span>
           </span>
@@ -608,6 +889,19 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
           <span>
             Plan: <span className="font-mono text-[#E2E8F0]">gemini-4-hydrogen</span>
           </span>
+          {hasStudioWork && !busy && (
+            <>
+              <span aria-hidden="true" className="text-white/20">·</span>
+              <button
+                type="button"
+                onClick={onRequestClearAll}
+                className="flex items-center gap-1 rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/40 hover:bg-rose-500/10 hover:text-rose-200"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Her Şeyi Temizle</span>
+              </button>
+            </>
+          )}
           <span aria-hidden="true" className="text-white/20">·</span>
           <button
             type="button"
@@ -1041,7 +1335,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={segments.length === 0 || isTranscribing || isGeneratingPlan}
+                disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingChapters}
                 onClick={handleExtractSelectiveSubtitles}
                 className={`flex w-full items-center justify-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   segments.length > 0
@@ -1058,9 +1352,81 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
               </button>
             )}
           </div>
+
+          {/* Stage 4: Hydrogen Documentary Chapter Titles (Lower-Left Box + <1s Fade) */}
+          <div className="space-y-3.5 border-t border-white/[0.08] pt-5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-medium text-[#F1F5F9]">
+                <Bookmark className="h-4 w-4 text-[#D99B26]" />
+                <span>4. Bölüm Başlıkları (Sol Alt Title)</span>
+              </div>
+              <span className="font-mono text-[11px] text-[#64748B]">.ASS · Free</span>
+            </div>
+
+            <p className="text-xs leading-relaxed text-[#94A3B8]">
+              Belgeseldeki ana konu ve dönem geçişlerini otomatik tespit eder. Sol alt köşede kutu içinde{' '}
+              <span className="text-[#CBD5E1]">1 saniyeden kısa</span> sürede yumuşakça belirip kaybolan
+              bölüm başlıkları üretir; tüm başlıkları ve renkleri dilediğiniz gibi düzenleyebilirsiniz.
+            </p>
+
+            {chapterError && (
+              <div className="flex items-start gap-2.5 rounded-md border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <p className="leading-relaxed">{chapterError}</p>
+              </div>
+            )}
+
+            {isExtractingChapters ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#D99B26]" />
+                    <span className="truncate text-xs font-medium text-[#F1F5F9]">
+                      {chapterProgress?.message || 'Hydrogen bölüm geçişlerini analiz ediyor...'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => chapterAbortRef.current?.abort()}
+                    className="shrink-0 rounded-md border border-white/[0.1] px-2.5 py-1 text-xs font-medium text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300"
+                  >
+                    İptal Et
+                  </button>
+                </div>
+
+                {chapterRetryNotice !== null && (
+                  <p className="font-mono text-xs tabular-nums text-[#D99B26]">
+                    {chapterRetryNotice.reason} — {chapterRetryNotice.secondsLeft} sn sonra yeniden denenecek...
+                  </p>
+                )}
+
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#0B0F17]">
+                  <div className="h-full w-2/3 animate-pulse bg-[#D99B26]" />
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={segments.length === 0 || isTranscribing || isGeneratingPlan || isExtractingSelective}
+                onClick={handleExtractChapterTitles}
+                className={`flex w-full items-center justify-center gap-2 rounded-md border px-4 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  segments.length > 0
+                    ? 'cursor-pointer border-[#D99B26]/50 bg-[#D99B26]/12 text-[#F1F5F9] hover:bg-[#D99B26]/22'
+                    : 'border-white/[0.1] bg-[#0B0F17] text-[#64748B]'
+                }`}
+              >
+                <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
+                <span>
+                  {chapterEntries.length > 0
+                    ? 'Hydrogen ile Bölüm Geçişlerini Yeniden Bul'
+                    : 'Hydrogen ile Bölüm Geçişlerini Bul'}
+                </span>
+              </button>
+            )}
+          </div>
         </section>
 
-        {/* Right: Unified Tabbed Output (Transkript | Sahne Planı & Promptlar | Seçme Altyazı) */}
+        {/* Right: Unified Tabbed Output (Transkript | Sahne Planı | Seçme Altyazı | Bölüm Başlıkları) */}
         <section className="flex flex-col rounded-lg border border-white/[0.08] bg-[#131924] p-6 lg:col-span-7">
           {/* Output Tab Switcher */}
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
@@ -1107,6 +1473,20 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   Seçme Altyazı{selectiveEntries.length > 0 ? ` (${selectiveEntries.length})` : ''}
                 </span>
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveRightTab('chapters')}
+                className={`flex items-center gap-1.5 whitespace-nowrap rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                  activeRightTab === 'chapters'
+                    ? 'bg-[#1A2230] text-[#F1F5F9]'
+                    : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
+                <span>
+                  Bölüm Başlıkları{chapterEntries.length > 0 ? ` (${chapterEntries.length})` : ''}
+                </span>
+              </button>
             </div>
 
             {activeRightTab === 'transcript' && segments.length > 0 && (
@@ -1122,6 +1502,12 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             {activeRightTab === 'selective' && selectiveEntries.length > 0 && (
               <p className="font-mono text-xs tabular-nums text-[#64748B]">
                 {selectiveEntries.length} seçme satır{selectiveModelUsed ? ` · ${selectiveModelUsed}` : ''}
+              </p>
+            )}
+            {activeRightTab === 'chapters' && chapterEntries.length > 0 && (
+              <p className="font-mono text-xs tabular-nums text-[#64748B]">
+                {chapterEntries.length} bölüm · Giriş {(chFadeInMs / 1000).toFixed(2)}s / Çıkış {(chFadeOutMs / 1000).toFixed(2)}s
+                {chapterModelUsed ? ` · ${chapterModelUsed}` : ''}
               </p>
             )}
           </div>
@@ -1798,12 +2184,226 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
             </div>
           )}
 
+          {/* TAB 4: DOCUMENTARY CHAPTER TITLES (LOWER-LEFT BOX + <1s FADE) */}
+          {activeRightTab === 'chapters' && (
+            <div className="space-y-4">
+              {/* Sub-mode Switcher + Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="inline-flex rounded-md border border-white/[0.08] bg-[#0B0F17] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setChapterViewMode('edit')}
+                    className={`rounded px-3 py-1 text-xs font-medium transition-colors ${
+                      chapterViewMode === 'edit'
+                        ? 'bg-[#1A2230] text-[#F1F5F9]'
+                        : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    Başlıkları Düzenle ({chapterEntries.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChapterViewMode('style')}
+                    className={`flex items-center gap-1.5 rounded px-3 py-1 text-xs font-medium transition-colors ${
+                      chapterViewMode === 'style'
+                        ? 'bg-[#1A2230] text-[#F1F5F9]'
+                        : 'text-[#94A3B8] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    <Palette className="h-3 w-3 text-[#D99B26]" />
+                    <span>Stil &amp; Geçiş</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleAddManualChapterEntry}
+                    className="flex items-center gap-1 rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <span>Bölüm Ekle</span>
+                  </button>
+                  {chapterEntries.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadChaptersAss}
+                      className="flex items-center gap-1.5 rounded-md bg-[#D99B26] px-3 py-1.5 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>.ASS İndir</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {chapterViewMode === 'style' ? (
+                <ChapterTitleStyleEditor
+                  style={chapterTitleStyle}
+                  onChange={onChangeChapterTitleStyle}
+                  onApplyDurationToAll={
+                    chapterEntries.length > 0
+                      ? (sec) =>
+                          setChapterEntries((prev) =>
+                            prev.map((item) => ({ ...item, durationSec: sec }))
+                          )
+                      : undefined
+                  }
+                  sampleEyebrow={chapterEntries[0]?.eyebrow || 'BÖLÜM 1'}
+                  sampleTitle={chapterEntries[0]?.title || 'İslam Öncesi Hicaz'}
+                />
+              ) : chapterEntries.length === 0 ? (
+                <div className="flex min-h-[380px] flex-col items-center justify-center text-center">
+                  <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-md border border-white/[0.08] bg-[#0B0F17] text-[#64748B]">
+                    <Bookmark className="h-5 w-5" />
+                  </div>
+                  <h2 className="text-sm font-medium text-[#E2E8F0]">
+                    Bölüm başlıkları burada görünecek
+                  </h2>
+                  <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
+                    Sol taraftan <span className="text-[#CBD5E1]">Hydrogen ile Bölüm Geçişlerini Bul</span>{' '}
+                    düğmesine basın. Hydrogen belgeseldeki ana konu geçişlerini tespit edip sol alt köşede
+                    yumuşakça belirip kaybolan başlıklar oluşturur; isterseniz{' '}
+                    <span className="text-[#CBD5E1]">+ Bölüm Ekle</span> ile elle de ekleyebilirsiniz.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-[11px] text-[#64748B]">
+                    Başlangıç zamanını, ekranda kalma süresini (varsayılan {chapterTitleStyle.defaultDurationSec} sn), üst
+                    etiketi ve ana başlığı elle düzenleyebilirsiniz. Giriş {(chFadeInMs / 1000).toFixed(2)} sn · Çıkış{' '}
+                    {(chFadeOutMs / 1000).toFixed(2)} sn.
+                  </p>
+                  <div className="max-h-[540px] space-y-2.5 overflow-y-auto pr-1">
+                    {chapterEntries.map((entry, idx) => {
+                      const timeVal =
+                        chapterTimeDrafts[entry.id] !== undefined
+                          ? chapterTimeDrafts[entry.id]
+                          : formatHHMMSS(entry.startSec);
+
+                      return (
+                        <div
+                          key={entry.id}
+                          className="space-y-2 rounded-md border border-white/[0.08] bg-[#0B0F17] p-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-[11px] font-semibold tabular-nums text-[#D99B26]">
+                                #{idx + 1}
+                              </span>
+
+                              {audioObjectUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSeekTo(entry.startSec)}
+                                  title="Bu bölüm geçişini sesten dinle"
+                                  className="flex h-6 w-6 items-center justify-center rounded border border-white/[0.08] bg-[#131924] text-[#94A3B8] hover:border-[#D99B26]/50 hover:text-[#D99B26]"
+                                >
+                                  <Play className="h-3 w-3 fill-current" />
+                                </button>
+                              )}
+
+                              <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                                <span className="text-[#64748B]">Başlangıç:</span>
+                                <input
+                                  type="text"
+                                  aria-label="Bölüm başlangıç zamanı"
+                                  value={timeVal}
+                                  onChange={(e) =>
+                                    setChapterTimeDrafts((prev) => ({
+                                      ...prev,
+                                      [entry.id]: e.target.value,
+                                    }))
+                                  }
+                                  onBlur={() => handleCommitChapterTime(entry.id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') e.currentTarget.blur();
+                                  }}
+                                  className="w-20 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-0.5 text-center tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                                />
+                              </div>
+
+                              <div className="flex items-center gap-1 font-mono text-[11px]">
+                                <span className="text-[#64748B]">Süre:</span>
+                                <input
+                                  type="number"
+                                  aria-label="Bölüm başlığı görünme süresi (saniye)"
+                                  min={2}
+                                  max={15}
+                                  step={0.5}
+                                  value={entry.durationSec}
+                                  onChange={(e) => {
+                                    const val = Number(e.target.value);
+                                    if (Number.isFinite(val)) {
+                                      handleUpdateChapterEntry(entry.id, {
+                                        durationSec: Math.max(2, Math.min(15, val)),
+                                      });
+                                    }
+                                  }}
+                                  className="w-14 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-0.5 text-center tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                                />
+                                <span className="text-[#64748B]">sn</span>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteChapterEntry(entry.id)}
+                              title="Bu bölüm başlığını sil"
+                              className="rounded p-1 text-[#64748B] transition-colors hover:bg-rose-500/10 hover:text-rose-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                            <div className="sm:col-span-4">
+                              <input
+                                type="text"
+                                value={entry.eyebrow || ''}
+                                onChange={(e) =>
+                                  handleUpdateChapterEntry(entry.id, { eyebrow: e.target.value })
+                                }
+                                placeholder="Üst etiket (örn. BÖLÜM 1 — boş bırakılabilir)"
+                                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
+                              />
+                            </div>
+                            <div className="sm:col-span-8">
+                              <input
+                                type="text"
+                                value={entry.title}
+                                onChange={(e) =>
+                                  handleUpdateChapterEntry(entry.id, { title: e.target.value })
+                                }
+                                placeholder="Bölüm başlığı (örn. İslam Öncesi Hicaz)"
+                                className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Bottom 1-Click Handoff to Step 1 Documentary Editor */}
-          {(segments.length > 0 || scenePlan.length > 0 || selectiveEntries.length > 0) && (
+          {(segments.length > 0 ||
+            scenePlan.length > 0 ||
+            selectiveEntries.length > 0 ||
+            chapterEntries.length > 0) && (
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-4 text-xs text-[#64748B]">
               <span>
-                {selectiveEntries.length > 0
-                  ? `Hazırlanan ${selectiveEntries.length} satırlık seçme altyazı ve stil ayarları doğrudan Kurgu & Render paketine aktarılır.`
+                {chapterEntries.length > 0 || selectiveEntries.length > 0
+                  ? [
+                      scenePlan.length > 0 ? `${scenePlan.length} sahne planı` : null,
+                      selectiveEntries.length > 0 ? `${selectiveEntries.length} seçme altyazı` : null,
+                      chapterEntries.length > 0 ? `${chapterEntries.length} bölüm başlığı` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') + ' doğrudan Kurgu & Render paketine aktarılır.'
                   : scenePlan.length > 0
                     ? 'Üretilen sahne süre planını (.TXT) ve transkripti (.SRT) tek tıkla Kurgu Adım 1’e aktarın; ardından numaralı görselleri bırakmanız yeterli.'
                     : 'Bu transkripti doğrudan Kurgu Adım 1’e aktarabilirsiniz.'}
@@ -1819,19 +2419,24 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     audioDuration,
                     scenePlan.length > 0 ? scenePlan : undefined,
                     scenePlan.length > 0 ? `${baseName}_sahne_plani_ve_promptlar.txt` : undefined,
-                    selectiveEntries.length > 0 ? selectiveEntries : undefined
+                    selectiveEntries.length > 0 ? selectiveEntries : undefined,
+                    chapterEntries.length > 0 ? chapterEntries : undefined
                   )
                 }
                 className="flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[#D99B26]/40 bg-[#D99B26]/10 px-3 py-1.5 font-medium text-[#F1F5F9] transition-colors hover:bg-[#D99B26]/20 disabled:opacity-50"
               >
                 <span>
-                  {scenePlan.length > 0 && selectiveEntries.length > 0
-                    ? "Plan + Seçme Altyazıyı Adım 1'e Aktar"
-                    : selectiveEntries.length > 0
-                      ? "Seçme Altyazıyı Adım 1'e Aktar"
-                      : scenePlan.length > 0
-                        ? "Plan + Transkripti Adım 1'e Aktar"
-                        : "Transkripti Adım 1'e Aktar"}
+                  {chapterEntries.length > 0 && selectiveEntries.length > 0
+                    ? "Tümünü Adım 1'e Aktar"
+                    : chapterEntries.length > 0
+                      ? "Bölüm Başlıklarıyla Adım 1'e Aktar"
+                      : scenePlan.length > 0 && selectiveEntries.length > 0
+                        ? "Plan + Seçme Altyazıyı Adım 1'e Aktar"
+                        : selectiveEntries.length > 0
+                          ? "Seçme Altyazıyı Adım 1'e Aktar"
+                          : scenePlan.length > 0
+                            ? "Plan + Transkripti Adım 1'e Aktar"
+                            : "Transkripti Adım 1'e Aktar"}
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 text-[#D99B26]" />
               </button>

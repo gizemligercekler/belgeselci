@@ -1,5 +1,8 @@
 import JSZip from 'jszip';
 import {
+  ChapterTitleEntry,
+  ChapterTitleStyleConfig,
+  DEFAULT_CHAPTER_TITLE_STYLE,
   DEFAULT_SUBTITLE_STYLE,
   FIXED_DISSOLVE_SEC,
   SubtitleStyleConfig,
@@ -19,6 +22,15 @@ export interface ExportTimelinePayload {
   burnSubtitles: boolean;
   subtitleFile: string | null;
   subtitleStyle?: SubtitleStyleConfig;
+  burnChapterTitles: boolean;
+  chapterTitlesFile: string | null;
+  chapterTitleStyle?: ChapterTitleStyleConfig;
+  chapterTitles?: Array<{
+    startSec: number;
+    durationSec: number;
+    eyebrow?: string;
+    title: string;
+  }>;
   scenes: Array<{
     orderNumber: number;
     filename: string;
@@ -34,14 +46,199 @@ export interface ExportTimelinePayload {
   }>;
 }
 
+function hexToAssColorTs(hex: string, opacityPct = 100): string {
+  const clean = (hex || '#FFFFFF').replace('#', '').trim();
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean.padEnd(6, '0');
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  const op = Math.max(0, Math.min(100, opacityPct));
+  const alpha = Math.round((1 - op / 100) * 255);
+  const toHex = (n: number) => n.toString(16).toUpperCase().padStart(2, '0');
+  return `&H${toHex(alpha)}${toHex(b)}${toHex(g)}${toHex(r)}`;
+}
+
+function hexToAssBgrOnly(hex: string): string {
+  const clean = (hex || '#D99B26').replace('#', '').trim();
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean.padEnd(6, '0');
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  const toHex = (n: number) => n.toString(16).toUpperCase().padStart(2, '0');
+  return `&H${toHex(b)}${toHex(g)}${toHex(r)}&`;
+}
+
+function formatAssTime(sec: number): string {
+  const clamped = Math.max(0, sec);
+  const totalCs = Math.round(clamped * 100);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const s = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(raw: string): string {
+  return raw
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '\\{')
+    .replace(/\}/g, '\\}')
+    .replace(/\r?\n/g, ' ')
+    .trim();
+}
+
+function getAssContrastInk(hex: string): string {
+  const clean = (hex || '#000000').replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const r = parseInt(full.slice(0, 2), 16) || 0;
+  const g = parseInt(full.slice(2, 4), 16) || 0;
+  const b = parseInt(full.slice(4, 6), 16) || 0;
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum > 0.62 ? '&H00170F0B' : '&H00FFFFFF';
+}
+
+/**
+ * Generates a 1920x1080 UTF-8 ASS overlay file (`chapters.ass`) that renders all 6 modern
+ * lower-left documentary chapter title styles with independent smooth sub-1-second
+ * fade-in & fade-out (`\fad(fadeInMs,fadeOutMs)`) using libass.
+ */
+export function generateChaptersAss(
+  chapters: ChapterTitleEntry[],
+  style: ChapterTitleStyleConfig = DEFAULT_CHAPTER_TITLE_STYLE
+): string {
+  const safe = { ...DEFAULT_CHAPTER_TITLE_STYLE, ...style };
+  const variant = safe.variant || 'sol_serit';
+  const fontName = safe.fontName.replace(/,/g, '');
+  const titleSize = Math.max(20, Math.min(48, Math.round(safe.fontSize * 1.15)));
+  const eyebrowSize = Math.max(14, Math.round(titleSize * 0.54));
+  const boldFlag = safe.bold ? -1 : 0;
+  const italicFlag = safe.italic ? -1 : 0;
+  const primaryCol = hexToAssColorTs(safe.textColor, 100);
+  const primaryInline = hexToAssBgrOnly(safe.textColor);
+  const accentCol = hexToAssColorTs(safe.accentColor, 100);
+  const accentInline = hexToAssBgrOnly(safe.accentColor);
+  const badgeInkCol = getAssContrastInk(safe.accentColor);
+  const boxCol = hexToAssColorTs(safe.backgroundColor, Math.max(35, safe.backgroundOpacity));
+  const shadowCol = '&H99000000';
+  const legacyFade = typeof safe.fadeMs === 'number' ? safe.fadeMs : 600;
+  const fadeInMs = Math.max(
+    150,
+    Math.min(950, Math.round(typeof safe.fadeInMs === 'number' ? safe.fadeInMs : legacyFade))
+  );
+  const fadeOutMs = Math.max(
+    150,
+    Math.min(950, Math.round(typeof safe.fadeOutMs === 'number' ? safe.fadeOutMs : legacyFade))
+  );
+  const fadTag = `{\\fad(${fadeInMs},${fadeOutMs})}`;
+
+  const header = `[Script Info]
+Title: Belgesel Kurgu Asistani - Bolum Basliklari
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: ChapterBox,${fontName},${titleSize},${primaryCol},${primaryCol},${boxCol},${boxCol},${boldFlag},${italicFlag},0,0,100,100,0,0,3,20,0,1,92,80,96,1
+Style: ChapterClean,${fontName},${titleSize},${primaryCol},${primaryCol},&H66000000,${shadowCol},${boldFlag},${italicFlag},0,0,100,100,0,0,1,1.5,2.5,1,84,80,96,1
+Style: ChapterBadge,${fontName},${eyebrowSize},${badgeInkCol},${badgeInkCol},${accentCol},${accentCol},-1,0,0,0,100,100,2,0,3,9,0,1,92,80,166,1
+Style: ChapterAccentBar,Arial,20,${accentCol},${accentCol},${accentCol},&HFF000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
+
+  const events: string[] = [];
+  const sorted = [...chapters]
+    .filter((ch) => ch.title.trim().length > 0)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  for (const ch of sorted) {
+    const startStr = formatAssTime(ch.startSec);
+    const endStr = formatAssTime(ch.startSec + Math.max(1.5, ch.durationSec));
+    const cleanTitle = escapeAssText(ch.title);
+    const cleanEyebrow = ch.eyebrow ? escapeAssText(ch.eyebrow.toLocaleUpperCase('tr-TR')) : '';
+    const barHeight = cleanEyebrow ? Math.round(titleSize + eyebrowSize + 44) : Math.round(titleSize + 38);
+
+    if (variant === 'alt_cizgi') {
+      // BBC / Apple TV+: clean shadow text + horizontal accent rule
+      if (cleanEyebrow) {
+        events.push(
+          `Dialogue: 2,${startStr},${endStr},ChapterClean,,84,80,${96 + titleSize + 24},,${fadTag}{\\fs${eyebrowSize}\\c${accentInline}\\b1\\i0\\fsp2}${cleanEyebrow}`
+        );
+      }
+      const lineY = 1080 - (96 + titleSize + 14);
+      events.push(
+        `Dialogue: 1,${startStr},${endStr},ChapterAccentBar,,0,0,0,,${fadTag}{\\an7\\pos(84,${lineY})\\p1}m 0 0 l 140 0 l 140 4 l 0 4{\\p0}`
+      );
+      events.push(
+        `Dialogue: 2,${startStr},${endStr},ChapterClean,,84,80,96,,${fadTag}${cleanTitle}`
+      );
+    } else if (variant === 'etiket_rozet' || variant === 'vurgulu_blok') {
+      // Stacked solid accent eyebrow badge + contrasting title box (+ left bar for vurgulu_blok)
+      if (cleanEyebrow) {
+        const badgeMarginV = 96 + titleSize + 32;
+        events.push(
+          `Dialogue: 2,${startStr},${endStr},ChapterBadge,,92,80,${badgeMarginV},,${fadTag}${cleanEyebrow}`
+        );
+      }
+      if (variant === 'vurgulu_blok') {
+        const boxH = Math.round(titleSize + 38);
+        const topY = 1080 - 96 - boxH + 18;
+        events.push(
+          `Dialogue: 3,${startStr},${endStr},ChapterAccentBar,,0,0,0,,${fadTag}{\\an7\\pos(70,${topY})\\p1}m 0 0 l 7 0 l 7 ${boxH} l 0 ${boxH}{\\p0}`
+        );
+      }
+      events.push(
+        `Dialogue: 1,${startStr},${endStr},ChapterBox,,92,80,96,,${fadTag}${cleanTitle}`
+      );
+    } else if (variant === 'minimal_saf') {
+      // A24 / Minimal clean typography with accent square marker
+      const body = cleanEyebrow
+        ? `${fadTag}{\\fs${eyebrowSize}\\c${accentInline}\\b1\\i0\\fsp2}■ ${cleanEyebrow}\\N{\\fs${titleSize}\\c${primaryInline}\\b${safe.bold ? 1 : 0}\\i${safe.italic ? 1 : 0}\\fsp0}${cleanTitle}`
+        : `${fadTag}${cleanTitle}`;
+      events.push(`Dialogue: 2,${startStr},${endStr},ChapterClean,,84,80,96,,${body}`);
+    } else if (variant === 'sinematik_cerceve') {
+      // Framed historical card with crisp top accent rule
+      const topY = 1080 - 96 - barHeight + 16;
+      events.push(
+        `Dialogue: 2,${startStr},${endStr},ChapterAccentBar,,0,0,0,,${fadTag}{\\an7\\pos(72,${topY})\\p1}m 0 0 l 220 0 l 220 4 l 0 4{\\p0}`
+      );
+      const body = cleanEyebrow
+        ? `${fadTag}{\\fs${eyebrowSize}\\c${accentInline}\\b1\\i0\\fsp2}${cleanEyebrow}\\N{\\fs${titleSize}\\c${primaryInline}\\b${safe.bold ? 1 : 0}\\i${safe.italic ? 1 : 0}\\fsp0}${cleanTitle}`
+        : `${fadTag}${cleanTitle}`;
+      events.push(`Dialogue: 1,${startStr},${endStr},ChapterBox,,92,80,96,,${body}`);
+    } else {
+      // Default 'sol_serit': Documentary translucent box + crisp left vertical accent bar
+      const topY = 1080 - 96 - barHeight + 18;
+      events.push(
+        `Dialogue: 2,${startStr},${endStr},ChapterAccentBar,,0,0,0,,${fadTag}{\\an7\\pos(68,${topY})\\p1}m 0 0 l 7 0 l 7 ${barHeight} l 0 ${barHeight}{\\p0}`
+      );
+      const body = cleanEyebrow
+        ? `${fadTag}{\\fs${eyebrowSize}\\c${accentInline}\\b1\\i0\\fsp2}${cleanEyebrow}\\N{\\fs${titleSize}\\c${primaryInline}\\b${safe.bold ? 1 : 0}\\i${safe.italic ? 1 : 0}\\fsp0}${cleanTitle}`
+        : `${fadTag}${cleanTitle}`;
+      events.push(`Dialogue: 1,${startStr},${endStr},ChapterBox,,92,80,96,,${body}`);
+    }
+  }
+
+  return `${header}\n${events.join('\n')}\n`;
+}
+
 export function buildTimelineJson(
   audioFileName: string,
   totalAudioDuration: number,
   zoomSpeedPerSec: number,
   scenes: TimelineScene[],
   burnSubtitles = false,
-  subtitleStyle: SubtitleStyleConfig = DEFAULT_SUBTITLE_STYLE
+  subtitleStyle: SubtitleStyleConfig = DEFAULT_SUBTITLE_STYLE,
+  burnChapterTitles = false,
+  chapterTitles: ChapterTitleEntry[] = [],
+  chapterTitleStyle: ChapterTitleStyleConfig = DEFAULT_CHAPTER_TITLE_STYLE
 ): ExportTimelinePayload {
+  const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   return {
     audioFile: audioFileName,
     totalAudioDuration,
@@ -52,6 +249,19 @@ export function buildTimelineJson(
     burnSubtitles,
     subtitleFile: burnSubtitles ? 'subtitles.srt' : null,
     ...(burnSubtitles ? { subtitleStyle } : {}),
+    burnChapterTitles: includeChapters,
+    chapterTitlesFile: includeChapters ? 'chapters.ass' : null,
+    ...(includeChapters
+      ? {
+          chapterTitleStyle,
+          chapterTitles: chapterTitles.map((ch) => ({
+            startSec: ch.startSec,
+            durationSec: ch.durationSec,
+            ...(ch.eyebrow?.trim() ? { eyebrow: ch.eyebrow.trim() } : {}),
+            title: ch.title.trim(),
+          })),
+        }
+      : {}),
     scenes: scenes.map((sc) => ({
       orderNumber: sc.orderNumber,
       filename: sc.filename,
@@ -368,23 +578,32 @@ def build_ass_force_style(style_cfg: dict | None) -> str:
     )
 
 
-def burn_subtitles_onto_video(
+def burn_overlays_onto_video(
     ffmpeg_bin: str,
     input_video: Path,
-    subtitle_filename: str,
     out_video: Path,
     base_dir: Path,
     fps: int,
+    subtitle_filename: str | None = None,
     subtitle_style: dict | None = None,
+    chapters_filename: str | None = None,
 ) -> None:
     """
-    Burns UTF-8 Turkish SRT subtitles using the exact user-configured style from timeline.json.
-    Runs with cwd=base_dir and relative subtitle filename so Windows drive letters
-    (e.g. C:\\...) never break FFmpeg's subtitles filter escaping.
+    Burns UTF-8 Turkish SRT subtitles and/or fading lower-left ASS chapter titles
+    in a single high-quality video pass so there is zero double-encoding.
+    Runs with cwd=base_dir and relative filenames so Windows drive letters never break FFmpeg escaping.
     """
-    style = build_ass_force_style(subtitle_style)
-    vf = f"subtitles='{subtitle_filename}':charenc=UTF-8:force_style='{style}'"
+    filters: list[str] = []
+    if subtitle_filename:
+        style = build_ass_force_style(subtitle_style)
+        filters.append(f"subtitles='{subtitle_filename}':charenc=UTF-8:force_style='{style}'")
+    if chapters_filename:
+        filters.append(f"ass='{chapters_filename}'")
 
+    if not filters:
+        return
+
+    vf = ",".join(filters)
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -408,7 +627,7 @@ def burn_subtitles_onto_video(
         "-an",
         str(out_video),
     ]
-    run_cmd(cmd, "Altyazi gomme (subtitles.srt)", cwd=base_dir)
+    run_cmd(cmd, "Altyazi ve bolum basliklari isleme", cwd=base_dir)
 
 
 def main() -> None:
@@ -434,6 +653,9 @@ def main() -> None:
     burn_subtitles = bool(data.get("burnSubtitles", False))
     subtitle_name = data.get("subtitleFile") or "subtitles.srt"
     subtitle_path = base_dir / subtitle_name
+    burn_chapters = bool(data.get("burnChapterTitles", False))
+    chapters_name = data.get("chapterTitlesFile") or "chapters.ass"
+    chapters_path = base_dir / chapters_name
 
     if not scenes:
         print("HATA: timeline.json icinde hic sahne yok.")
@@ -448,6 +670,8 @@ def main() -> None:
     missing = []
     if burn_subtitles and not subtitle_path.exists():
         missing.append(f"Altyazi dosyasi: {subtitle_name}")
+    if burn_chapters and not chapters_path.exists():
+        missing.append(f"Bolum basliklari dosyasi: {chapters_name}")
     for sc in scenes:
         img_p = base_dir / sc["filename"]
         if not img_p.exists():
@@ -478,6 +702,7 @@ def main() -> None:
     print(f"Zoom Hizi   : %{zoom_speed * 100:.2f}/sn (Sabit Hiz, L_i = D_i + {dissolve_sec:.1f}s)")
     print(f"Cozunurluk  : 1920x1080 @ {fps}fps | Dissolve: {dissolve_sec:.1f} sn")
     print(f"Altyazi     : {'ACIK (' + subtitle_name + ')' if burn_subtitles else 'KAPALI'}")
+    print(f"Bolum Title : {'ACIK (' + chapters_name + ')' if burn_chapters else 'KAPALI'}")
     print("=" * 64)
 
     tmp_dir = base_dir / "_belgesel_render_tmp"
@@ -543,20 +768,26 @@ def main() -> None:
         )
 
         video_for_mux = merged_video
-        if burn_subtitles:
+        if burn_subtitles or burn_chapters:
             subtitle_style = data.get("subtitleStyle")
-            print(f"\\nAltyazilar ({subtitle_name}) secili stille videoya isleniyor...")
-            subtitled_video = tmp_dir / "merged_subtitled.mp4"
-            burn_subtitles_onto_video(
+            overlay_labels = []
+            if burn_subtitles:
+                overlay_labels.append(f"altyazi ({subtitle_name})")
+            if burn_chapters:
+                overlay_labels.append(f"sol alt bolum basliklari ({chapters_name})")
+            print(f"\\nVideoya isleniyor: {' + '.join(overlay_labels)}...")
+            overlaid_video = tmp_dir / "merged_overlaid.mp4"
+            burn_overlays_onto_video(
                 ffmpeg_bin=ffmpeg_bin,
                 input_video=merged_video,
-                subtitle_filename=subtitle_name,
-                out_video=subtitled_video,
+                out_video=overlaid_video,
                 base_dir=base_dir,
                 fps=fps,
+                subtitle_filename=subtitle_name if burn_subtitles else None,
                 subtitle_style=subtitle_style,
+                chapters_filename=chapters_name if burn_chapters else None,
             )
-            video_for_mux = subtitled_video
+            video_for_mux = overlaid_video
 
         if audio_path is None:
             final_output = base_dir / "belgesel_1080p.mp4"
@@ -652,12 +883,17 @@ export function generateExportReadme(
   totalAudioDuration: number,
   sceneCount: number,
   zoomSpeedPerSec: number,
-  burnSubtitles = false
+  burnSubtitles = false,
+  burnChapterTitles = false
 ): string {
   const cleanAudio = audioFileName.trim();
   const isWav = Boolean(cleanAudio) && /\.(wav|aif|aiff|flac)$/i.test(cleanAudio);
   const outName = isWav ? 'belgesel_1080p.mov' : 'belgesel_1080p.mp4';
-  const fileCount = burnSubtitles ? 4 : 3;
+  const extraFiles: string[] = [];
+  if (burnSubtitles) extraFiles.push('`subtitles.srt`');
+  if (burnChapterTitles) extraFiles.push('`chapters.ass`');
+  const fileCount = 3 + extraFiles.length;
+  const extraFilesList = extraFiles.length > 0 ? `, ${extraFiles.join(', ')}` : '';
 
   return `# Belgesel Kurgu Asistanı — Render Paketi
 
@@ -668,12 +904,13 @@ Bu paket, **Belgesel Kurgu Asistanı** ile hazırladığınız zaman çizelgesin
 - **Görsel Sayısı:** ${sceneCount} adet
 - **Genel Zoom Hızı:** ${formatZoomSpeedPct(zoomSpeedPerSec)} (tüm kliplerde ve 1 sn dissolve boyunca sabit hız)
 - **Videoya Gömülü Altyazı:** ${burnSubtitles ? 'Açık (`subtitles.srt` dosyası UTF-8 Türkçe olarak videoya işlenir)' : 'Kapalı'}
+- **Bölüm Başlıkları (Sol Alt Title):** ${burnChapterTitles ? 'Açık (`chapters.ass` ile sol altta yumuşak belirme/kaybolma efektiyle işlenir)' : 'Kapalı'}
 - **Çıktı Dosyası:** \`${outName}\`${isWav ? ' *(Kayıpsız WAV sesi yeniden kodlamadan korumak için Filmora uyumlu MOV)*' : ''}
 
 ## 3 Adımda Video Oluşturma
 
 1. **Dosyaları Medya Klasörüne Koyun:**
-   Bu ZIP içindeki \`timeline.json\`, \`render.py\`${burnSubtitles ? ' ve `subtitles.srt`' : ''} dosyalarını, ${cleanAudio ? `orijinal ses dosyanızın (\`${cleanAudio}\`) ve ` : ''}tüm sıralı görsellerinizin bulunduğu **aynı klasörün içine** kopyalayın.
+   Bu ZIP içindeki \`timeline.json\`, \`render.py\`${extraFilesList} dosyalarını, ${cleanAudio ? `orijinal ses dosyanızın (\`${cleanAudio}\`) ve ` : ''}tüm sıralı görsellerinizin bulunduğu **aynı klasörün içine** kopyalayın.
 
 2. **FFmpeg ve Python 3'ün Kurulu Olduğundan Emin Olun:**
    - **Windows:** PowerShell'de \`winget install Gyan.FFmpeg\` (Python yoksa \`winget install Python.Python.3.12\`)
@@ -701,10 +938,14 @@ export async function downloadKurguPaketiZip(
   scenes: TimelineScene[],
   burnSubtitles = false,
   transcriptSegments: TranscriptSegment[] = [],
-  subtitleStyle: SubtitleStyleConfig = DEFAULT_SUBTITLE_STYLE
+  subtitleStyle: SubtitleStyleConfig = DEFAULT_SUBTITLE_STYLE,
+  burnChapterTitles = false,
+  chapterTitles: ChapterTitleEntry[] = [],
+  chapterTitleStyle: ChapterTitleStyleConfig = DEFAULT_CHAPTER_TITLE_STYLE
 ): Promise<void> {
   const zip = new JSZip();
   const includeSubs = burnSubtitles && transcriptSegments.length > 0;
+  const includeChapters = burnChapterTitles && chapterTitles.length > 0;
 
   const timelinePayload = buildTimelineJson(
     audioFileName,
@@ -712,13 +953,19 @@ export async function downloadKurguPaketiZip(
     zoomSpeedPerSec,
     scenes,
     includeSubs,
-    subtitleStyle
+    subtitleStyle,
+    includeChapters,
+    chapterTitles,
+    chapterTitleStyle
   );
 
   zip.file('timeline.json', JSON.stringify(timelinePayload, null, 2));
   zip.file('render.py', generateRenderPy());
   if (includeSubs) {
     zip.file('subtitles.srt', segmentsToSrt(transcriptSegments));
+  }
+  if (includeChapters) {
+    zip.file('chapters.ass', generateChaptersAss(chapterTitles, chapterTitleStyle));
   }
   zip.file(
     'README.md',
@@ -727,7 +974,8 @@ export async function downloadKurguPaketiZip(
       totalAudioDuration,
       scenes.length,
       zoomSpeedPerSec,
-      includeSubs
+      includeSubs,
+      includeChapters
     )
   );
 
