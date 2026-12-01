@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { spawn } from 'node:child_process';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -42,6 +43,91 @@ function parseRetryAfterSec(rawHeader: string | null): number {
     if (diffSec > 0) return Math.min(120, diffSec);
   }
   return 10;
+}
+
+const RETRYABLE_DEEPGRAM_STATUSES = new Set([408, 499, 500, 502, 503, 504]);
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Compresses a mono 16kHz WAV chunk into compact OGG Opus (~6x-10x smaller) in memory via FFmpeg
+ * so uploads to Deepgram complete in <1s and never hit 408 Request Upload Timeout.
+ * Falls back transparently to the original WAV buffer if FFmpeg is unavailable or fails.
+ */
+function compressWavToOggOpus(
+  wavBuffer: Buffer
+): Promise<{ buffer: Buffer; contentType: string }> {
+  return new Promise((resolve) => {
+    const fallback = () => resolve({ buffer: wavBuffer, contentType: 'audio/wav' });
+    let settled = false;
+    const finish = (result: { buffer: Buffer; contentType: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    let ff;
+    try {
+      ff = spawn('ffmpeg', [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'wav',
+        '-i',
+        'pipe:0',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        '32k',
+        '-vbr',
+        'on',
+        '-compression_level',
+        '5',
+        '-f',
+        'ogg',
+        'pipe:1',
+      ]);
+    } catch {
+      fallback();
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish({ buffer: wavBuffer, contentType: 'audio/wav' });
+    }, 12_000);
+
+    ff.stdout.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    ff.stdin.on('error', () => {
+      // ignore EPIPE if ffmpeg exits early
+    });
+    ff.on('error', () => {
+      finish({ buffer: wavBuffer, contentType: 'audio/wav' });
+    });
+    ff.on('close', (code) => {
+      if (code === 0) {
+        const ogg = Buffer.concat(chunks);
+        if (ogg.length > 0 && ogg.length < wavBuffer.length) {
+          finish({ buffer: ogg, contentType: 'audio/ogg' });
+          return;
+        }
+      }
+      finish({ buffer: wavBuffer, contentType: 'audio/wav' });
+    });
+
+    ff.stdin.end(wavBuffer);
+  });
 }
 
 interface DeepgramWord {
@@ -442,14 +528,58 @@ async function startServer() {
         `${DEEPGRAM_LISTEN_BASE_URL}?model=${encodeURIComponent(deepgramModel)}` +
         '&language=tr&smart_format=true&punctuate=true&utterances=true&paragraphs=true';
 
-      const dgRes = await fetch(listenUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Token ${deepgramApiKey}`,
-          'Content-Type': 'audio/wav',
-        },
-        body: new Uint8Array(wavBuffer),
-      });
+      // Shrink ~5.7MB WAV chunk down to ~600KB OGG Opus before uploading to Deepgram
+      // to eliminate 408 Request Upload Timeouts on slower or congested links.
+      const { buffer: uploadBuffer, contentType: uploadContentType } =
+        await compressWavToOggOpus(wavBuffer);
+
+      let dgRes: globalThis.Response | null = null;
+      let lastFetchErr: unknown = null;
+      const serverRetryDelaysMs = [2000, 4000];
+
+      for (let attempt = 0; attempt <= serverRetryDelaysMs.length; attempt++) {
+        try {
+          const candidateRes = await fetch(listenUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Token ${deepgramApiKey}`,
+              'Content-Type': uploadContentType,
+              'Content-Length': String(uploadBuffer.byteLength),
+            },
+            body: new Uint8Array(uploadBuffer),
+            signal: AbortSignal.timeout(90_000),
+          });
+
+          if (
+            RETRYABLE_DEEPGRAM_STATUSES.has(candidateRes.status) &&
+            attempt < serverRetryDelaysMs.length
+          ) {
+            await candidateRes.text().catch(() => '');
+            console.warn(
+              `[/api/transcribe-chunk] Deepgram transient status ${candidateRes.status}, retrying in ${serverRetryDelaysMs[attempt]}ms...`
+            );
+            await sleepMs(serverRetryDelaysMs[attempt]);
+            continue;
+          }
+
+          dgRes = candidateRes;
+          break;
+        } catch (fetchErr) {
+          lastFetchErr = fetchErr;
+          if (attempt < serverRetryDelaysMs.length) {
+            console.warn(
+              `[/api/transcribe-chunk] Deepgram network/timeout error, retrying in ${serverRetryDelaysMs[attempt]}ms...`
+            );
+            await sleepMs(serverRetryDelaysMs[attempt]);
+            continue;
+          }
+          throw fetchErr;
+        }
+      }
+
+      if (!dgRes) {
+        throw lastFetchErr || new Error('Deepgram bağlantısı kurulamadı.');
+      }
 
       if (dgRes.status === 429) {
         const retryAfterSec = parseRetryAfterSec(dgRes.headers.get('retry-after'));
@@ -481,7 +611,7 @@ async function startServer() {
         }
 
         const upstreamStatus = dgRes.status;
-        // CRITICAL: Map nginx-intercepted 403/502/503/504 to safe JSON statuses
+        // CRITICAL: Map nginx-intercepted 403/502/503/504 and transient 408/499/500 to safe JSON statuses
         if (upstreamStatus === 401 || upstreamStatus === 403) {
           res.status(401).json({
             error: 'Deepgram API anahtarı geçersiz veya yetkisiz.',
@@ -490,10 +620,17 @@ async function startServer() {
           });
           return;
         }
-        if (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) {
-          const retryAfterSec = parseRetryAfterSec(dgRes.headers.get('retry-after'));
+        if (RETRYABLE_DEEPGRAM_STATUSES.has(upstreamStatus)) {
+          const retryAfterSec =
+            upstreamStatus === 408 || upstreamStatus === 499
+              ? 6
+              : parseRetryAfterSec(dgRes.headers.get('retry-after'));
+          const statusMsg =
+            upstreamStatus === 408 || upstreamStatus === 499
+              ? `Deepgram yükleme zaman aşımına uğradı (${upstreamStatus}). Kısa beklemenin ardından otomatik yeniden denenecek.`
+              : `Deepgram sunucusu geçici olarak yoğun (${upstreamStatus}). Kısa beklemenin ardından otomatik yeniden denenecek.`;
           res.status(429).json({
-            error: `Deepgram sunucusu geçici olarak yoğun (${upstreamStatus}). Kısa beklemenin ardından otomatik yeniden denenecek.`,
+            error: statusMsg,
             retryAfterSec,
             retryable: true,
             upstreamStatus,
@@ -861,7 +998,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
             imagePrompt: {
               type: Type.STRING,
               description:
-                'Single-paragraph 55-85 word English positive-only historical documentary photograph prompt ending with "full-frame edge-to-edge photograph", containing zero cinema/film/resolution terms and zero negative "no ..." phrases.',
+                'Single-paragraph 55-85 word English positive-only historical documentary photograph prompt that MUST explicitly include the historical century or year inside the prompt text itself (e.g. "7th-century CE", "in 610 CE", "6th-century BCE", "in 1959") so clothing and architecture match the exact era, ending with "full-frame edge-to-edge photograph", zero cinema/film/resolution terms, zero negative "no ..." phrases.',
             },
           },
           required: ['title', 'era', 'startSec', 'endSec', 'imagePrompt'],
@@ -890,6 +1027,10 @@ Sinema/film dili yerine her zaman belgesel fotoğrafçılık dili kullan:
 3. POZİTİF ANLATIM KURALI VE TARİHSEL DOĞRULUK (Olumsuz "no ..." listesi KESİNLİKLE YASAK):
 - Promptların içine "no text", "no watermark", "no black bars", "no letterbox", "no borders", "no anachronisms", "no eyeglasses", "no modern buildings", "no electricity", "no printed books" gibi "no ..." veya "without ..." ile başlayan OLUMSUZ ifadeler ASLA yazma.
 - Her sahnenin geçtiği yüzyılı, yılı ve bölgeyi transkriptten tespit et ve "era" alanına Türkçe yaz (örn: "7. Yüzyıl / 610, Mekke", "1959, Michigan ABD").
+- YÜZYIL / DÖNEMİ HER PROMPTUN İÇİNE YAZMA ZORUNLULUĞU (EN KRİTİK KURAL — MODERN KIYAFET ENGELİ):
+  * Dönemi sadece dışarıdaki "era" alanına yazmak KESİNLİKLE YETMEZ! Görsel üretici (Nano Banana) yalnızca "imagePrompt" metnini okur; promptun içinde yüzyıl/yıl yazmazsa insanlara günümüz kıyafetleri ve modern çevre çizer!
+  * Bu yüzden ÜRETTİĞİN HER TEKİL "imagePrompt" METNİNİN İÇİNE istisnasız olarak o sahnenin yüzyılını veya yılını İngilizce ve açıkça yaz (örn. "7th-century CE", "in 610 CE", "early 7th-century Hijaz", "6th-century BCE Babylon", "1st-century Judea", "15th-century Ottoman", "in 1959").
+  * Ayrıca sahnedeki insanların giysilerini, mimariyi ve eşyaları da mutlaka o yüzyıla bağlayarak pozitif tarif et (örn. "authentic 7th-century CE woven wool robes and headwraps", "7th-century CE mudbrick courtyard").
 - Seçilen dönemde henüz icat edilmemiş hiçbir nesneyi (örn. 13. yy öncesi gözlük, 1850 öncesi camlı gaz lambası veya elektrik, matbaa öncesi basılı kitap) sahneye koyma; bunu olumsuz ifade yazmadan SADECE o döneme ait gerçek unsurları pozitif betimleyerek sağla:
   * Aydınlatma: "illuminated solely by flickering clay olive oil lamps" / "pale silver moonlight" / "natural daylight"
   * Çevre: "surrounded exclusively by ancient mudbrick dwellings and untouched desert hills"
@@ -908,7 +1049,7 @@ Sinema/film dili yerine her zaman belgesel fotoğrafçılık dili kullan:
 - "title" alanı kısa, anlaşılır TÜRKÇE sahne başlığı olmalıdır (dosya adı olarak kullanılacak).
 - "imagePrompt" alanı TEK PARAGRAF, akıcı İngilizce ve KESİNLİKLE 55–85 kelime arasında olmalıdır.
 - ÖRNEK DOĞRU PROMPT:
-  "Wide-angle historical documentary photograph from behind of a forty-year-old Arab man in a rough woven wool cloak and headwrap descending steep jagged rocky slopes outside Mecca on a summer night in 610 CE, silhouette against barren desert ridges and distant mudbrick dwellings below, illuminated solely by pale silver moonlight, muted earthy nocturnal palette, authentic 7th-century Hijazi textiles and weathered stone textures, full-frame edge-to-edge photograph"
+  "Wide-angle historical documentary photograph from behind of a forty-year-old Arab man in a rough woven wool cloak and headwrap descending steep jagged rocky slopes outside Mecca on a summer night in 610 CE, silhouette against barren desert ridges and distant mudbrick dwellings below, illuminated solely by pale silver moonlight, muted earthy nocturnal palette, authentic 7th-century CE Hijazi textiles and weathered stone textures, full-frame edge-to-edge photograph"
 
 ZAMANLAMA VE SÜRE ÜST SINIRI KURALLARI (KESİN):
 - İlk sahne KESİNLİKLE ${safeStart.toFixed(2)} saniyesinde başlamalıdır.
@@ -931,7 +1072,7 @@ ${countInstruction}
 ZAMAN DAMGALI TRANSKRİPT BÖLÜMÜ:
 ${transcriptBlock}
 
-Yukarıdaki aralık (${safeStart.toFixed(2)}s -> ${safeEnd.toFixed(2)}s) için kesintisiz, her sahnesi en fazla ${maxSec} saniye süren, 55-85 kelimelik, yasaklı sinema/çözünürlük/olumsuz "no..." ifadelerinden tamamen arındırılmış, "full-frame edge-to-edge photograph" ile biten, dönemsel olarak %100 doğru sahne planını JSON dizisi olarak üret.`;
+Yukarıdaki aralık (${safeStart.toFixed(2)}s -> ${safeEnd.toFixed(2)}s) için kesintisiz, her sahnesi en fazla ${maxSec} saniye süren, 55-85 kelimelik, yasaklı sinema/çözünürlük/olumsuz "no..." ifadelerinden tamamen arındırılmış, HER TEKİL imagePrompt METNİNİN İÇİNE sahnenin geçtiği yüzyılı/yılı İngilizce olarak açıkça yazan (örn. "7th-century CE", "in 610 CE"), "full-frame edge-to-edge photograph" ile biten sahne planını JSON dizisi olarak üret.`;
 
       type RawSceneItem = {
         title?: string;
@@ -990,6 +1131,87 @@ Yukarıdaki aralık (${safeStart.toFixed(2)}s -> ${safeEnd.toFixed(2)}s) için k
         const combined = `${title} ${promptText} ${transcript}`;
         if (NINTH_OR_LATER_RE.test(combined)) return false;
         return PRE_9TH_CENTURY_RE.test(combined);
+      };
+
+      const toOrdinal = (n: number): string => {
+        const mod100 = n % 100;
+        if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+        switch (n % 10) {
+          case 1:
+            return `${n}st`;
+          case 2:
+            return `${n}nd`;
+          case 3:
+            return `${n}rd`;
+          default:
+            return `${n}th`;
+        }
+      };
+
+      const HAS_EXPLICIT_ERA_IN_PROMPT_RE =
+        /\b(?:\d{1,2}(?:st|nd|rd|th)[\s-]+century|(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|twenty-first)[\s-]+century|\d{3,4}\s*(?:ce|bce|bc|ad)\b|(?:ce|ad|bc|bce)\s*\d{3,4}\b|(?:in|circa|c\.|around|year|early|mid-|late)\s+(?:[1-9]\d{2}|1\d{3}|20[0-2]\d)\b|(?:1[1-9]\d{2}s|19\d{2}|20[0-2]\d)\b)/i;
+
+      const HAS_HUMAN_SUBJECT_RE =
+        /\b(?:man|men|woman|women|person|people|crowd|villagers?|merchants?|soldiers?|warriors?|scholars?|scribes?|priests?|pilgrims?|travelers?|elders?|kings?|rulers?|prophets?|figure|figures|arab|bedouin|shepherd|family|child|children|nomads?|caravan\s+leaders?)\b/i;
+
+      // Extract a clean English historical century/year tag from `sceneEra` (or documentaryContext)
+      // so Nano Banana ALWAYS sees the exact era INSIDE `imagePrompt` and never draws modern clothes!
+      const extractEnglishEraTag = (era: string, fallbackText = ''): string => {
+        const candidates: Array<{ src: string; strictYear: boolean }> = [];
+        const cleanEraSrc = String(era || '').trim();
+        const cleanFallbackSrc = String(fallbackText || '').trim();
+        if (cleanEraSrc) candidates.push({ src: cleanEraSrc, strictYear: false });
+        if (cleanFallbackSrc) candidates.push({ src: cleanFallbackSrc, strictYear: true });
+
+        for (const { src, strictYear } of candidates) {
+          const isBce = /(?:m\.?\s*ö\.?|bce|\bbc\b)/i.test(src);
+
+          // 1. Turkish century: "7. Yüzyıl", "7. yy", "M.Ö. 6. yüzyıl"
+          const trCent = src.match(/(?:^|[^\d])(\d{1,2})\.\s*(?:yüzyıl|yy\b)/i);
+          if (trCent) {
+            const c = Number(trCent[1]);
+            if (c >= 1 && c <= 21) {
+              if (isBce) return `${toOrdinal(c)}-century BCE`;
+              return c <= 14 ? `${toOrdinal(c)}-century CE` : `${toOrdinal(c)}-century`;
+            }
+          }
+
+          // 2. English century: "7th century", "7th-century CE"
+          const enCent = src.match(/\b(\d{1,2})(?:st|nd|rd|th)[\s-]+century(?:\s+(bce|bc|ce|ad))?/i);
+          if (enCent) {
+            const c = Number(enCent[1]);
+            const suffix = (enCent[2] || '').toUpperCase();
+            if (c >= 1 && c <= 21) {
+              if (suffix === 'BCE' || suffix === 'BC' || isBce) return `${toOrdinal(c)}-century BCE`;
+              return c <= 14 ? `${toOrdinal(c)}-century CE` : `${toOrdinal(c)}-century`;
+            }
+          }
+
+          // 3. Specific historical year: in `era` allow bare years ("610", "1453"); in fallback text require explicit year markers
+          const yearMatch = strictYear
+            ? src.match(
+                /(?:(?:m\.?\s*ö\.?|m\.?\s*s\.?|ce|bce|bc|ad|in|circa|around|yılında|senesinde)\s+([1-9]\d{2}|1\d{3}|20[0-2]\d)\b|\b([1-9]\d{2}|1\d{3}|20[0-2]\d)\s*(?:ce|bce|bc|ad|yılında|yılı|senesinde)\b)/i
+              )
+            : src.match(/(?:(?:m\.?\s*ö\.?|m\.?\s*s\.?|ce|bce|bc|ad)\s*)?\b([1-9]\d{2}|1\d{3}|20[0-2]\d)\b/i);
+          const yrStr = yearMatch ? yearMatch[1] || yearMatch[2] : '';
+          if (yrStr) {
+            const yr = Number(yrStr);
+            if (isBce) {
+              const cent = Math.floor((yr - 1) / 100) + 1;
+              return `${toOrdinal(cent)}-century BCE (${yr} BCE)`;
+            }
+            if (yr < 1000) {
+              const cent = Math.floor((yr - 1) / 100) + 1;
+              return `${toOrdinal(cent)}-century CE (${yr} CE)`;
+            }
+            if (yr < 1900) {
+              const cent = Math.floor((yr - 1) / 100) + 1;
+              return `${toOrdinal(cent)}-century (${yr})`;
+            }
+            return `${yr}`;
+          }
+        }
+        return '';
       };
 
       // Deterministic sanitizer enforcing all Nano Banana / Gemini rules even if LLM slips a term
@@ -1063,10 +1285,21 @@ Yukarıdaki aralık (${safeStart.toFixed(2)}s -> ${safeEnd.toFixed(2)}s) için k
           }
         }
 
-        // 5. Remove any existing full-frame edge-to-edge suffix so we append cleanly once at the end
+        // 5. Remove any existing full-frame edge-to-edge suffix so we can inject missing era & append cleanly once
         p = p.replace(/(?:,\s*|\.\s*|\s+)?full[\s-]*frame\s+edge[\s-]*to[\s-]*edge\s+photograph\.?$/i, '');
 
-        // 6. Normalize punctuation & whitespace artifacts after stripping
+        // 6. Enforce explicit historical century/year INSIDE the prompt itself so Nano Banana never renders modern attire/surroundings
+        if (!HAS_EXPLICIT_ERA_IN_PROMPT_RE.test(p)) {
+          const eraTag = extractEnglishEraTag(sceneEra, `${sceneTranscript} ${documentaryContext} ${styleDirection}`);
+          if (eraTag) {
+            const periodClause = HAS_HUMAN_SUBJECT_RE.test(p)
+              ? `authentic ${eraTag} period attire and historical environment`
+              : `authentic ${eraTag} historical period setting`;
+            p = p ? `${p}, ${periodClause}` : `Realistic historical documentary photograph, ${periodClause}`;
+          }
+        }
+
+        // 7. Normalize punctuation & whitespace artifacts after stripping
         p = p
           .replace(/\s+([,.;:])/g, '$1')
           .replace(/,\s*,+/g, ',')
@@ -1243,6 +1476,7 @@ KURALLAR:
 - İlk alt sahne ${sc.startSec.toFixed(2)}s'de başlasın, son alt sahne ${sc.endSec.toFixed(2)}s'de bitsin.
 - Her alt sahnede FARKLI bir fotoğraf açısı ve odak kullan (örn. 1. wide-angle photograph, 2. medium shot photograph, 3. close-up photograph).
 - Sinema/film/çözünürlük kelimeleri ve olumsuz "no ..." kalıpları KESİNLİKLE yasak; her prompt 55-85 kelime, pozitif tarihsel betimlemeli ve "full-frame edge-to-edge photograph" ile bitsin.
+- HER BİR alt sahnenin İngilizce "imagePrompt" metninin İÇİNE sahnenin yüzyılını veya yılını (örn. "7th-century CE", "in 610 CE", "6th-century BCE") ve o yüzyıla özgü dönem kıyafetlerini/mimarisini MUTLAKA açıkça yaz; yüzyılı asla sadece dışarıdaki "era" alanına bırakma.
 - Sahne yalnızca Hz. Muhammed hakkında ise tüm alt sahnelerde MUTLAKA "from behind" (arkadan görünüm) kullan ve yüzünü kesinlikle betimleme (Hz. İsa, Hz. Musa gibi diğer peygamberler bu kurala dahil değildir).
 - Sahne 9. yüzyıl öncesindeyse ve Arapça yazı/harf/hat geçiyorsa MUTLAKA "unvocalized Arabic" ifadesini kullan.
 
@@ -1259,7 +1493,10 @@ ${subTranscript}`;
               },
             });
 
-            const splitRaw = parseJsonScenes(splitRes.text ?? '[]');
+            const splitRaw = parseJsonScenes(splitRes.text ?? '[]').map((sub) => ({
+              ...sub,
+              era: String(sub.era || '').trim() || sc.era,
+            }));
             if (splitRaw.length >= 2) {
               const splitNormalized = normalizeWindowScenes(splitRaw, sc.startSec, sc.endSec, firstNum);
               for (const sub of splitNormalized) {
@@ -1348,17 +1585,35 @@ ${subTranscript}`;
         )
         .join('\n');
 
+      const firstSegIdx = indexedSegments[0].idx;
+      const lastSegIdx = indexedSegments[indexedSegments.length - 1].idx;
+
       const systemInstruction = `Sen ödüllü bir Türkçe belgesel editörü, dinler tarihi araştırmacısı ve altyazı uzmanısın.
-Görevin, sana verilen zaman damgalı Türkçe belgesel transkripti içinden YALNIZCA videonun üzerine özel sinematik altyazı olarak basılacak en vurucu doğrudan konuşmaları (diyalogları) ve kutsal metin / tarihi metin alıntılarını ayıklamaktır.
+Görevin, sana verilen zaman damgalı Türkçe belgesel transkripti bölümünü (#${firstSegIdx} ile #${lastSegIdx} arası) SATIR SATIR, BAŞTAN SONA eksiksiz tarayarak videonun üzerine özel altyazı olarak basılacak TÜM doğrudan konuşmaları (diyalogları) ve TÜM kutsal metin / tarihi metin alıntılarını (ayet, hadis, dua, kitabe, mektup) eksiksiz ayıklamaktır.
 
-HANGİ SATIRLARI SEÇECEKSİN (SADECE BUNLAR):
-1. "diyalog": Bir kralın, peygamberin, rahibin, komutanın, bilginin veya tarihi bir şahsın doğrudan ağzından aktarılan sözler ve karşılıklı soru-cevap diyalogları (örn. "Kral şöyle dedi: ...", "Rahip ona şu cevabı verdi: ...", "Peygamber buyurdu ki: ...").
-2. "ayet": Kur'an-ı Kerim ayetleri, Tevrat pasajları, İncil / Zebur ayetleri veya kutsal kitaplardan doğrudan yapılan alıntı/okumalar.
-3. "alinti": Doğrudan metinden okunan önemli tarihi mektup, ferman, kitabe veya klasik eser cümleleri (yalnızca gerçekten doğrudan alıntı okunuyorsa).
+EKSİKSİZ TARAMA — HİÇBİR AYETİ VE DİYALOĞU KAÇIRMA:
+- ASLA sayı kotası koyma! Bu bölümde 0 tane varsa [] döndür; ama 5, 12 veya 25 tane gerçek ayet/diyalog varsa HEPSİNİ eksiksiz çıkar. "Yeterince seçtim" deyip ortadaki veya sondaki ayet/diyalogları ASLA atlama!
+- ÇOK ÖNEMLİ — TIRNAKSIZ ASR TRANSKRİPT UYARISI: Bu transkript ses kaydından otomatik çıkarıldığı (Deepgram) için metinde GENELLİKLE tırnak işareti (" ") ve iki nokta (:) YOKTUR! Bir ayet veya diyalog, anlatıcının cümlesinin hemen devamında noktasız/tırnaksız akabilir. Bu yüzden satırları anlam ve kip (1. ve 2. tekil/çoğul şahıs hitapları, emir kipleri, soru cümleleri, ayet üslubu) üzerinden dikkatle oku!
 
-KESİNLİKLE SEÇMEYECEKLERİN:
-- Normal belgesel dış ses anlatımı, tarihsel açıklama, özet, yorum veya geçiş cümlelerini ASLA alma!
-- Çok seçici ol: 1 saatlik bir belgeselin tamamında genellikle yalnızca 5–18 satır (20 dakikalık bir bölümde ortalama 1–6 satır) gerçekten bu kapsama girer. Eğer verilen bölümde hiç doğrudan diyalog veya kutsal metin alıntısı yoksa KESİNLİKLE boş dizi ([]) döndür; zorla satır uydurma!
+KESİNLİKLE YAKALAMAN GEREKENLER (TEK BİR TANESİNİ BİLE ATLA(MA)):
+1. "ayet" — TÜM Kutsal Metin Ayetleri ve Vahiy Alıntıları:
+   - Kur'an-ı Kerim ayetleri, Tevrat (Yaratılış, Çıkış, Levililer, Çölde Sayım, Tesniye vb.), Zebur (Mezmurlar), İncil (Matta, Markos, Luka, Yuhanna, Elçilerin İşleri, Mektuplar vb.) ve Peygamber kitaplarından (Yeşaya, Yeremya, Daniel, Hezekiel vb.) okunan HER ayet/pasaj.
+   - Kitap veya sure adı açıkça geçsin ("Kur'an'da şöyle buyrulur...", "Tevrat'ta şöyle yazar...", "Bakara suresinde...", "İncil'de dedi ki...") VEYA kitap adı hiç söylenmeden doğrudan okunsun ("Ey iman edenler...", "Rab şöyle diyor...", "Başlangıçta Tanrı...", "Oku, yaratan Rabbinin adıyla...", "Göklerin egemenliği...", "Sizi yaratan O'dur..."), HEPSİNİ mutlaka yakala!
+   - Bir ayet birden fazla ardışık segmente yayılıyorsa hepsini tek bütün olarak (veya çok uzunsa anlamlı 2 parça halinde) eksiksiz al.
+
+2. "diyalog" — TÜM Doğrudan Sözler, Emirler, Sorular, Cevaplar ve Dualar:
+   - Bir kralın, peygamberin, rahibin, bilginin, komutanın, elçinin, sahabenin, yöneticinin veya halktan birinin doğrudan ağzından aktarılan HER söz!
+   - Tırnaksız Türkçe kalıpları özellikle dikkatle yakala:
+     * "... dedi", "... diye sordu", "... diye seslendi", "... diye haykırdı", "... diye cevap verdi", "... cevabını verdi", "... diye fısıldadı", "... diye uyardı", "... diye yemin etti", "... buyurdu", "... emretti", "... ilan etti", "... şöyle dedi ...", "... şu sözlerle karşılık verdi ...", "... şöyle dua etti / yakardı ..."
+     * Örnek (tırnaksız ASR): "Kral öfkeyle elçiye dönüp sen kim oluyorsun da bana meydan okuyorsun dedi" → source: "Kral", text: "\\"Sen kim oluyorsun da bana meydan okuyorsun?\\""
+     * Örnek (tırnaksız ASR): "Peygamber korkmayın Allah bizimle beraberdir diye seslendi" → source: "Peygamber", text: "\\"Korkmayın, Allah bizimle beraberdir.\\""
+   - Karşılıklı diyaloglarda (A bir şey dedi, B ona cevap verdi, A tekrar konuştu) HER konuşmacının repliğini AYRI AYRI çıkar; sadece ilk cümleyi alıp cevabı asla atlama!
+
+3. "alinti" — Doğrudan Okunan Hadis, Tarihi Mektup, Ferman, Kitabe veya Klasik Eser Cümleleri:
+   - Doğrudan metinden okunan hadisler, tarihi fermanlar, mektuplar, taş kitabeler (örn. Kiros Silindiri, Hammurabi Kanunları, tarihçi/filozof alıntıları).
+
+SEÇMEYECEKLERİN (SADECE BUNLARI ATLA):
+- Yalnızca düz 3. tekil şahıs belgesel dış ses anlatımı, tarihî özet, yorum ve sahne geçişleri (örn. "Bunun üzerine ordu kuzeye doğru ilerledi ve üç gün sonra şehre ulaştı." veya içinde doğrudan söz bulunmayan dolaylı özetler: "Kral barış teklifini reddetti.").
 
 KAYNAK / REFERANS ("source") KURALLARI — ÇOK ÖNEMLİ:
 - "ayet" türü için: Okunan ayetin Kur'an-ı Kerim, Tevrat, İncil veya Zebur'da TAM OLARAK hangi sure/kitap ve bölüm:ayet numarasında geçtiğini tespit etmeye çalış!
@@ -1366,22 +1621,22 @@ KAYNAK / REFERANS ("source") KURALLARI — ÇOK ÖNEMLİ:
     - Kur'an-ı Kerim örnekleri: "Bakara: 15", "Âl-i İmrân: 189", "Enfal: 30", "Yûsuf: 4" (aralık varsa "Bakara: 15-16").
     - Tevrat / İncil / Zebur örnekleri: "Matta 5:9", "Çölde Sayım 6:24", "Daniel 2:20", "Yaratılış 1:1", "Mezmurlar 23:1" (sadece bölüm kesinse "Matta: 1", "Çölde Sayım: 1").
   * KESİN KURAL: Ayetin tam sure/kitap + ayet/bölüm numarasından %100 emin değilsen ASLA tahmin yürütme veya numara uydurma! Ayrıca "Kur'an Ayeti", "Kur'an", "Tevrat", "İncil", "Zebur", "Kutsal Metin" gibi genel/belirsiz kitap adlarını ASLA yazma — emin olamadığında "source" alanını mutlaka BOŞ STRİNG ("") bırak! Böylece ekranda yalnızca ayetin kendisi tırnak içinde ("...") görünür.
-- "diyalog" türü için: Konuşan kişinin kısa ve net Türkçe adını/unvanını yaz (örn: "Kral Nabukadnezar", "Başrahip", "Hz. Musa", "Firavun", "Kral").
-- "alinti" türü için: Varsa eserin/yazarın/kitabenin spesifik adını yaz (örn: "Herodot", "Kiros Silindiri"); yoksa "" bırak.
+- "diyalog" türü için: Konuşan kişinin kısa ve net Türkçe adını/unvanını yaz (örn: "Kral Nabukadnezar", "Başrahip", "Hz. Musa", "Firavun", "Kral", "Hz. Muhammed", "Elçi").
+- "alinti" türü için: Varsa eserin/yazarın/kitabenin spesifik adını yaz (örn: "Herodot", "Kiros Silindiri", "Buhari"); yoksa "" bırak.
 
 ZAMANLAMA VE METİN KURALLARI:
 - Her seçilen satır için transkriptteki tam başlangıç ve bitiş satır numaralarını (startSegmentIdx, endSegmentIdx) ve o alıntının transkript içindeki kesin saniye aralığını (startSec, endSec) ver.
-- Eğer bir diyalog veya ayet uzun bir transkript satırının sadece ikinci yarısında başlıyorsa (örneğin satırın başında "Kral öfkeyle haykırdı:" veya "Tevrat'ta şöyle buyrulur:" anlatıcı girişi varsa), "text" alanına SADECE söylenen sözü/ayeti yaz ve "startSec" değerini o sözün başladığı yaklaşık saniyeye koy (ancak mutlaka ilgili segmentin [startSec .. endSec] aralığı içinde kal).
-- "text" alanına anlatıcının giriş sözlerini koyma; yalnızca söylenen diyalog cümlesini veya okunan ayet/alıntı metnini düzgün Türkçe imla ile çift tırnak içinde ("...") yaz.
-- Uzun bir diyalog veya karşılıklı iki kişinin konuşması varsa, her konuşmacının sözünü AYRI bir altyazı öğesi olarak ver (ekranda kolay okunsun; her öğe tercihen 1–2 cümle ve 4–12 saniye arası olsun).`;
+- Eğer bir diyalog veya ayet uzun bir transkript satırının ortasında başlıyorsa (örneğin başında "Kral öfkeyle haykırdı" veya "Tevrat'ta şöyle yazar" anlatıcı girişi varsa), "text" alanına SADECE söylenen sözü/ayeti yaz ve "startSec" değerini o sözün başladığı yaklaşık saniyeye koy (ancak ilgili segmentin [startSec .. endSec] aralığı içinde kal).
+- "text" alanına anlatıcının "dedi / buyurdu / şöyle yazar" gibi çerçeve giriş-çıkış sözlerini koyma; yalnızca söylenen diyalog cümlesini veya okunan ayet/alıntı metnini düzgün Türkçe imla ile çift tırnak içinde ("...") yaz.
+- Çok uzun (15+ saniyelik) bir ayet veya konuşma varsa okunabilirliği korumak için 1–2 cümlelik (4–12 sn) ardışık parçalara böl.`;
 
       const prompt = `BELGESEL BAĞLAMI:
 ${documentaryContext.trim() || '(Genel bağlam transkriptten anlaşılacaktır.)'}
 
-NUMARALI VE ZAMAN DAMGALI TRANSKRİPT BÖLÜMÜ:
+NUMARALI VE ZAMAN DAMGALI TRANSKRİPT BÖLÜMÜ (#${firstSegIdx} – #${lastSegIdx}):
 ${transcriptLines}
 
-Yukarıdaki transkript içinden YALNIZCA doğrudan diyalogları, karşılıklı konuşmaları ve kutsal metin (Kur'an, Tevrat, İncil) / doğrudan tarihi metin alıntılarını JSON dizisi olarak çıkar. Ayetlerde kesin sure/kitap + ayet referansını ("Bakara: 15", "Matta 5:9", "Daniel 2:20", "Çölde Sayım: 1" gibi) yalnızca %100 eminsen yaz; emin değilsen "source" alanını "" (boş) bırak. Hiç uygun satır yoksa [] döndür.`;
+GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satırları tek tek kontrol et ve içinde geçen HER BİR doğrudan diyaloğu (tırnaksız "... dedi / sordu / buyurdu / seslendi" cümleleri ve karşılıklı cevaplar dahil), HER BİR kutsal metin ayetini (Kur'an, Tevrat, İncil, Zebur) ve HER BİR doğrudan tarihi/hadis alıntısını EKSİKSİZ olarak JSON dizisi halinde çıkar. Hiçbir ayet veya diyaloğu atlama! Ayetlerde kesin sure/kitap + ayet referansını ("Bakara: 15", "Matta 5:9", "Daniel 2:20", "Çölde Sayım: 1" gibi) yalnızca %100 eminsen yaz; emin değilsen "source" alanını "" (boş) bırak. Bu bölümde gerçekten hiçbiri yoksa [] döndür.`;
 
       const ai = createGenAIClient(apiKey);
       const response = await ai.models.generateContent({
@@ -1475,6 +1730,13 @@ Yukarıdaki transkript içinden YALNIZCA doğrudan diyalogları, karşılıklı 
         return stripped ? `"${stripped}"` : '';
       };
 
+      const normForSubMatch = (s: string): string =>
+        s
+          .toLocaleLowerCase('tr-TR')
+          .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
       for (const item of rawItems) {
         const rawTextVal = String(item?.text || '').replace(/\s+/g, ' ').trim();
         if (!rawTextVal) continue;
@@ -1493,6 +1755,22 @@ Yukarıdaki transkript içinden YALNIZCA doğrudan diyalogları, karşılıklı 
             sSec = startSeg.startSec;
           } else {
             sSec = Math.max(startSeg.startSec, sSec);
+          }
+
+          // Sub-segment refinement: if LLM just echoed startSeg.startSec on a longer segment that starts
+          // with narrator lead-in (e.g. "Kral şöyle dedi ..."), interpolate startSec to where the quote starts.
+          const segDur = startSeg.endSec - startSeg.startSec;
+          if (segDur > 3.5 && Math.abs(sSec - startSeg.startSec) < 0.25 && startSeg.text.length > 20) {
+            const normSeg = normForSubMatch(startSeg.text);
+            const quoteWords = normForSubMatch(rawTextVal).split(' ').filter(Boolean);
+            const probe = quoteWords.slice(0, Math.min(4, quoteWords.length)).join(' ');
+            if (probe.length >= 6) {
+              const pos = normSeg.indexOf(probe);
+              if (pos > 6 && normSeg.length > 0) {
+                const ratio = Math.min(0.85, pos / normSeg.length);
+                sSec = Math.min(startSeg.endSec - 0.8, startSeg.startSec + segDur * ratio);
+              }
+            }
           }
         } else {
           sSec = Number.isFinite(sSec) ? Math.max(minWinSec, Math.min(maxWinSec - 0.5, sSec)) : minWinSec;

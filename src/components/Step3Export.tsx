@@ -15,6 +15,8 @@ import {
   ChevronUp,
   Bookmark,
   Plus,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import {
   ChapterTitleEntry,
@@ -33,7 +35,7 @@ import {
   generateExportReadme,
   generateRenderPy,
 } from '../utils/exportBundle';
-import { segmentsToSrt } from '../utils/mediaUtils';
+import { chaptersToTxt, segmentsToSrt } from '../utils/mediaUtils';
 import { formatMMSS, formatZoomSpeedPct } from '../utils/timelineMath';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
 import {
@@ -95,6 +97,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const customSrtInputRef = useRef<HTMLInputElement>(null);
   const [activeTab, setActiveTab] = useState<PreviewTab>('readme');
   const [showStyleEditor, setShowStyleEditor] = useState(true);
+  const [showChapterListEditor, setShowChapterListEditor] = useState(false);
+  const [chapterTimeDrafts, setChapterTimeDrafts] = useState<Record<string, string>>({});
   const [showChapterStyleEditor, setShowChapterStyleEditor] = useState(true);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadedOnce, setDownloadedOnce] = useState(false);
@@ -243,7 +247,45 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     };
     onChangeChapterTitles([...chapterTitles, added].sort((a, b) => a.startSec - b.startSec));
     onToggleChapterTitles(true);
-    setShowChapterStyleEditor(true);
+    setShowChapterListEditor(true);
+  };
+
+  const parseChapterTimeInput = (raw: string): number | null => {
+    const cleaned = raw.trim().replace(',', '.');
+    if (!cleaned) return null;
+    if (/^\d+(?:\.\d+)?$/.test(cleaned)) return Math.max(0, Number(cleaned));
+    const parts = cleaned.split(':').map((p) => Number(p));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
+  };
+
+  const handleUpdateChapterRow = (id: string, patch: Partial<ChapterTitleEntry>) => {
+    const next = chapterTitles.map((ch) => (ch.id === id ? { ...ch, ...patch } : ch));
+    onChangeChapterTitles(next);
+  };
+
+  const handleCommitChapterTime = (id: string) => {
+    const draft = chapterTimeDrafts[id];
+    if (draft === undefined) return;
+    const parsed = parseChapterTimeInput(draft);
+    setChapterTimeDrafts((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    if (parsed === null) return;
+    const clamped =
+      totalAudioDuration > 0 ? Math.min(Math.max(0, totalAudioDuration - 1), parsed) : parsed;
+    const updated = chapterTitles
+      .map((ch) => (ch.id === id ? { ...ch, startSec: Math.round(clamped * 10) / 10 } : ch))
+      .sort((a, b) => a.startSec - b.startSec);
+    onChangeChapterTitles(updated);
+  };
+
+  const handleDeleteChapterRow = (id: string) => {
+    onChangeChapterTitles(chapterTitles.filter((ch) => ch.id !== id));
   };
 
   const handleCopyActive = async () => {
@@ -532,37 +574,183 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </div>
           </div>
 
-          {effectiveBurnChapters && (
+          {hasChaptersAvailable && (
             <div className="space-y-3 border-t border-white/[0.06] pt-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#94A3B8]">
                   {chapterTitles.slice(0, 5).map((ch, i) => (
-                    <span
+                    <button
                       key={ch.id}
-                      className="rounded border border-white/[0.07] bg-[#131924] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1]"
+                      type="button"
+                      onClick={() => setShowChapterListEditor(true)}
+                      title="Bölüm isimlerini düzenlemek için tıklayın"
+                      className="rounded border border-white/[0.07] bg-[#131924] px-2 py-0.5 font-mono text-[11px] text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
                     >
                       {formatMMSS(ch.startSec)} · {ch.title}
                       {i === 4 && chapterTitles.length > 5 ? ` +${chapterTitles.length - 5}` : ''}
-                    </span>
+                    </button>
                   ))}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowChapterStyleEditor((v) => !v)}
-                  className="flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
-                >
-                  <Palette className="h-3.5 w-3.5 text-[#D99B26]" />
-                  <span>Başlık Stili &amp; Fade</span>
-                  {showChapterStyleEditor ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowChapterListEditor((v) => !v)}
+                    className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      showChapterListEditor
+                        ? 'border-[#D99B26]/60 bg-[#D99B26]/15 text-[#F1F5F9]'
+                        : 'border-white/[0.1] bg-[#131924] text-[#CBD5E1] hover:border-[#D99B26]/50 hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    <Pencil className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <span>Başlıkları Düzenle ({chapterTitles.length})</span>
+                    {showChapterListEditor ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  {effectiveBurnChapters && (
+                    <button
+                      type="button"
+                      onClick={() => setShowChapterStyleEditor((v) => !v)}
+                      className="flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-[#131924] px-2.5 py-1 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                    >
+                      <Palette className="h-3.5 w-3.5 text-[#D99B26]" />
+                      <span>Başlık Stili &amp; Fade</span>
+                      {showChapterStyleEditor ? (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                    </button>
                   )}
-                </button>
+                </div>
               </div>
 
-              {showChapterStyleEditor && (
+              {showChapterListEditor && (
+                <div className="max-h-80 space-y-2 overflow-y-auto rounded-md border border-white/[0.08] bg-[#131924]/70 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+                    <span>
+                      Bölüm isimlerini, üst etiketleri ve başlangıç saniyelerini doğrudan buradan düzenleyebilirsiniz.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadTextFile(
+                          'bolum_basliklari.txt',
+                          chaptersToTxt(chapterTitles),
+                          'text/plain;charset=utf-8'
+                        )
+                      }
+                      className="flex items-center gap-1 rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                    >
+                      <Download className="h-3 w-3 text-[#D99B26]" />
+                      <span>Başlıkları İndir (.TXT)</span>
+                    </button>
+                  </div>
+                  {chapterTitles.map((entry, idx) => {
+                    const timeVal =
+                      chapterTimeDrafts[entry.id] !== undefined
+                        ? chapterTimeDrafts[entry.id]
+                        : formatMMSS(entry.startSec);
+
+                    return (
+                      <div
+                        key={entry.id}
+                        className="space-y-2 rounded-md border border-white/[0.08] bg-[#0B0F17] p-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[11px] font-semibold tabular-nums text-[#D99B26]">
+                              #{idx + 1}
+                            </span>
+
+                            <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                              <span className="text-[#64748B]">Başlangıç:</span>
+                              <input
+                                type="text"
+                                aria-label="Bölüm başlangıç zamanı"
+                                value={timeVal}
+                                onChange={(e) =>
+                                  setChapterTimeDrafts((prev) => ({
+                                    ...prev,
+                                    [entry.id]: e.target.value,
+                                  }))
+                                }
+                                onBlur={() => handleCommitChapterTime(entry.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') e.currentTarget.blur();
+                                }}
+                                className="w-20 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-0.5 text-center tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-1 font-mono text-[11px]">
+                              <span className="text-[#64748B]">Süre:</span>
+                              <input
+                                type="number"
+                                aria-label="Bölüm başlığı görünme süresi (saniye)"
+                                min={2}
+                                max={15}
+                                step={0.5}
+                                value={entry.durationSec}
+                                onChange={(e) => {
+                                  const val = Number(e.target.value);
+                                  if (Number.isFinite(val)) {
+                                    handleUpdateChapterRow(entry.id, {
+                                      durationSec: Math.max(2, Math.min(15, val)),
+                                    });
+                                  }
+                                }}
+                                className="w-14 rounded border border-white/[0.1] bg-[#131924] px-1.5 py-0.5 text-center tabular-nums text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+                              />
+                              <span className="text-[#64748B]">sn</span>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteChapterRow(entry.id)}
+                            title="Bu bölüm başlığını sil"
+                            className="rounded p-1 text-[#64748B] transition-colors hover:bg-rose-500/10 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                          <div className="sm:col-span-4">
+                            <input
+                              type="text"
+                              value={entry.eyebrow || ''}
+                              onChange={(e) =>
+                                handleUpdateChapterRow(entry.id, { eyebrow: e.target.value })
+                              }
+                              placeholder="Üst etiket (örn. BÖLÜM 1 — boş bırakılabilir)"
+                              className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#FDE68A] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-8">
+                            <input
+                              type="text"
+                              value={entry.title}
+                              onChange={(e) =>
+                                handleUpdateChapterRow(entry.id, { title: e.target.value })
+                              }
+                              placeholder="Bölüm başlığı adı"
+                              className="w-full rounded border border-white/[0.1] bg-[#131924] px-2.5 py-1.5 text-xs font-medium text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {effectiveBurnChapters && showChapterStyleEditor && (
                 <ChapterTitleStyleEditor
                   style={chapterTitleStyle}
                   onChange={onChangeChapterTitleStyle}

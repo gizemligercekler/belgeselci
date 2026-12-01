@@ -1,4 +1,5 @@
 import {
+  ChapterTitleEntry,
   DialogueSubtitleEntry,
   GeneratedScenePlanItem,
   TimingPlanEntry,
@@ -245,8 +246,12 @@ export async function sliceAudioIntoWavChunks(
     const endSec = Math.min(totalDuration, offsetSec + chunkSeconds);
     const durationSec = Math.max(0.1, endSec - offsetSec);
 
+    const chunkMinutesLabel =
+      chunkSeconds >= 60 && chunkSeconds % 60 === 0
+        ? `${chunkSeconds / 60} dakikalık`
+        : `${Math.round(chunkSeconds)} saniyelik`;
     onDecodeProgress?.(
-      `5 dakikalık 16kHz WAV parçaları hazırlanıyor (${idx + 1}/${totalChunks})...`
+      `${chunkMinutesLabel} 16kHz WAV parçaları hazırlanıyor (${idx + 1}/${totalChunks})...`
     );
     await yieldTick();
 
@@ -636,4 +641,353 @@ export function parseFlexibleTimeSec(raw: string): number | null {
     return Number((nums[0] * 3600 + nums[1] * 60 + nums[2]).toFixed(2));
   }
   return null;
+}
+
+/**
+ * Formats documentary chapter titles into a clean, human-readable, Notepad-editable .TXT backup
+ * that round-trips 100% losslessly via parseChapterTitlesFile().
+ * Format:
+ *   1. 00:00:00 (7 sn) | BÖLÜM 1 | İslam Öncesi Hicaz
+ */
+export function chaptersToTxt(entries: ChapterTitleEntry[]): string {
+  const sorted = [...entries]
+    .filter((ch) => ch.title.trim().length > 0)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  const lines = [
+    '# BÖLÜM BAŞLIKLARI (Belgesel Kurgu Asistanı)',
+    '# Biçim: Sıra. Başlangıç (Süre sn) | Üst Etiket | Başlık Adı',
+    '',
+    ...sorted.map((ch, idx) => {
+      const dur = Number(Math.max(2, Math.min(15, ch.durationSec || 7)).toFixed(1));
+      const durLabel = Number.isInteger(dur) ? String(dur) : dur.toFixed(1);
+      const eyebrow = (ch.eyebrow || '').replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
+      const title = ch.title.replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
+      return eyebrow
+        ? `${idx + 1}. ${formatHHMMSS(ch.startSec)} (${durLabel} sn) | ${eyebrow} | ${title}`
+        : `${idx + 1}. ${formatHHMMSS(ch.startSec)} (${durLabel} sn) | ${title}`;
+    }),
+  ];
+
+  return `${lines.join('\n')}\n`;
+}
+
+function parseAssClockToSec(ts: string): number | null {
+  const m = ts.trim().match(/^(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})$/);
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const min = parseInt(m[2], 10);
+  const sec = parseInt(m[3], 10);
+  const frac = m[4].length === 2 ? parseInt(m[4], 10) / 100 : parseInt(m[4].padEnd(3, '0'), 10) / 1000;
+  return Number((h * 3600 + min * 60 + sec + frac).toFixed(2));
+}
+
+/**
+ * Parses chapter titles from ANY exported backup format:
+ * - Our .TXT backup ("1. 00:00:00 (7 sn) | BÖLÜM 1 | Başlık" or "00:08:14 - Başlık")
+ * - Our exported .ASS file (chapters.ass / *_bolum_basliklari.ass)
+ * - Standard .SRT file
+ * - JSON array or timeline.json containing chapterTitles
+ */
+export function parseChapterTitlesFile(
+  rawContent: string,
+  defaultDurationSec = 7
+): ChapterTitleEntry[] {
+  const normalized = rawContent.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return [];
+
+  const safeDefaultDur = Math.max(2, Math.min(15, defaultDurationSec || 7));
+  const now = Date.now();
+
+  // 1. JSON array or timeline.json object
+  if (normalized.startsWith('{') || normalized.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(normalized) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { chapterTitles?: unknown[] }).chapterTitles)
+          ? (parsed as { chapterTitles: unknown[] }).chapterTitles
+          : null;
+      if (list) {
+        const out: ChapterTitleEntry[] = [];
+        list.forEach((raw, idx) => {
+          if (!raw || typeof raw !== 'object') return;
+          const item = raw as Record<string, unknown>;
+          const title = String(item.title || '').trim();
+          const startSec = Number(item.startSec);
+          if (!title || !Number.isFinite(startSec) || startSec < 0) return;
+          const dur = Number(item.durationSec);
+          out.push({
+            id: `ch_imp_${now}_${idx}`,
+            startSec: Number(startSec.toFixed(2)),
+            durationSec: Number.isFinite(dur) ? Math.max(2, Math.min(15, dur)) : safeDefaultDur,
+            eyebrow: String(item.eyebrow || '').trim() || undefined,
+            title,
+          });
+        });
+        if (out.length > 0) return out.sort((a, b) => a.startSec - b.startSec);
+      }
+    } catch {
+      // Fall through to text parsers
+    }
+  }
+
+  // 2. ASS file (chapters.ass / *_bolum_basliklari.ass)
+  if (/\[Events\]/i.test(normalized) && /^Dialogue:/im.test(normalized)) {
+    const grouped = new Map<
+      string,
+      { startSec: number; durationSec: number; eyebrow?: string; title?: string }
+    >();
+
+    for (const line of normalized.split('\n')) {
+      if (!/^Dialogue:/i.test(line.trim())) continue;
+      // Format: Dialogue: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+      const body = line.replace(/^Dialogue:\s*/i, '');
+      const parts: string[] = [];
+      let rest = body;
+      for (let i = 0; i < 9; i++) {
+        const commaIdx = rest.indexOf(',');
+        if (commaIdx < 0) break;
+        parts.push(rest.slice(0, commaIdx).trim());
+        rest = rest.slice(commaIdx + 1);
+      }
+      if (parts.length < 9) continue;
+
+      const startSec = parseAssClockToSec(parts[1]);
+      const endSec = parseAssClockToSec(parts[2]);
+      const styleName = parts[3] || '';
+      const rawText = rest.trim();
+
+      // Skip vector drawing accent bars
+      if (/ChapterAccentBar/i.test(styleName) || /\\p1/i.test(rawText)) continue;
+      if (startSec === null) continue;
+
+      const durationSec =
+        endSec !== null && endSec > startSec
+          ? Number(Math.max(2, Math.min(15, endSec - startSec)).toFixed(1))
+          : safeDefaultDur;
+
+      // Split on \N before stripping tags so multi-line eyebrow + title stays distinct
+      const rawSegments = rawText
+        .split(/\\N/i)
+        .map((seg) =>
+          seg
+            .replace(/\{[^}]*\}/g, '')
+            .replace(/^[■•▪]\s*/, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+        )
+        .filter(Boolean);
+
+      if (rawSegments.length === 0) continue;
+
+      const bucketKey = `${startSec.toFixed(1)}`;
+      const existing = grouped.get(bucketKey) || { startSec, durationSec };
+
+      if (rawSegments.length >= 2) {
+        existing.eyebrow = rawSegments[0];
+        existing.title = rawSegments.slice(1).join(' ');
+      } else if (/ChapterBadge/i.test(styleName) || /\\fsp2/i.test(rawText)) {
+        existing.eyebrow = rawSegments[0];
+      } else {
+        existing.title = rawSegments[0];
+      }
+
+      grouped.set(bucketKey, existing);
+    }
+
+    const fromAss: ChapterTitleEntry[] = [];
+    let idx = 0;
+    for (const item of grouped.values()) {
+      const finalTitle = (item.title || item.eyebrow || '').trim();
+      if (!finalTitle) continue;
+      fromAss.push({
+        id: `ch_ass_${now}_${idx++}`,
+        startSec: item.startSec,
+        durationSec: item.durationSec,
+        eyebrow: item.title && item.eyebrow ? item.eyebrow : undefined,
+        title: finalTitle,
+      });
+    }
+    if (fromAss.length > 0) {
+      return fromAss.sort((a, b) => a.startSec - b.startSec);
+    }
+  }
+
+  // 3. SRT file
+  if (/-->/.test(normalized)) {
+    const segs = parseSrtToSegments(normalized);
+    if (segs.length > 0) {
+      return segs.map((seg, idx) => {
+        const pipeParts = seg.text
+          .split('|')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const dur = Number(Math.max(2, Math.min(15, seg.endSec - seg.startSec || safeDefaultDur)).toFixed(1));
+        return {
+          id: `ch_srt_${now}_${idx}`,
+          startSec: seg.startSec,
+          durationSec: dur,
+          eyebrow: pipeParts.length >= 2 ? pipeParts[0] : undefined,
+          title: pipeParts.length >= 2 ? pipeParts.slice(1).join(' | ') : seg.text,
+        };
+      });
+    }
+  }
+
+  // 4. Clean TXT format:
+  //    "1. 00:00:00 (7 sn) | BÖLÜM 1 | İslam Öncesi Hicaz"
+  //    "00:08:14 | İlk Vahiy"
+  //    "08:14 - İlk Vahiy"
+  //    "08:14 İlk Vahiy"
+  const out: ChapterTitleEntry[] = [];
+  const lines = normalized.split('\n');
+  for (let idx = 0; idx < lines.length; idx++) {
+    const rawLine = lines[idx].trim();
+    if (!rawLine || rawLine.startsWith('#') || rawLine.startsWith('//')) continue;
+
+    // Strip optional leading index ("1. ", "02) ", "#3 ")
+    const stripped = rawLine.replace(/^(?:#\s*)?\d+\s*[.):\-]\s*(?=\d{1,2}:\d{2})/, '').trim();
+
+    // Match leading timestamp HH:MM:SS or MM:SS (with optional decimal)
+    const tsMatch = stripped.match(/^(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,2})?)\s*(.*)$/);
+    if (!tsMatch) continue;
+
+    const startSec = parseFlexibleTimeSec(tsMatch[1]);
+    if (startSec === null) continue;
+
+    let remainder = tsMatch[2].trim();
+    let durationSec = safeDefaultDur;
+
+    // Optional duration right after timestamp: "(7 sn)" or "(7.5 saniye)" or "7 sn"
+    const durMatch = remainder.match(
+      /^\(?\s*(\d+(?:[.,]\d+)?)\s*(?:saniye|sn\.?|sec(?:onds?)?)\s*\)?\s*(.*)$/i
+    );
+    if (durMatch) {
+      const parsedDur = Number(durMatch[1].replace(',', '.'));
+      if (Number.isFinite(parsedDur) && parsedDur > 0) {
+        durationSec = Number(Math.max(2, Math.min(15, parsedDur)).toFixed(1));
+      }
+      remainder = durMatch[2].trim();
+    }
+
+    // Remove leading separator ("|", "-", "–", "—", ":")
+    remainder = remainder.replace(/^[|\-–—:]+\s*/, '').trim();
+    if (!remainder) continue;
+
+    const pipeParts = remainder
+      .split('|')
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    let eyebrow: string | undefined;
+    let title: string;
+    if (pipeParts.length >= 2) {
+      eyebrow = pipeParts[0];
+      title = pipeParts.slice(1).join(' | ');
+    } else {
+      title = remainder;
+    }
+
+    if (!title) continue;
+    out.push({
+      id: `ch_txt_${now}_${idx}`,
+      startSec,
+      durationSec,
+      eyebrow,
+      title,
+    });
+  }
+
+  return out.sort((a, b) => a.startSec - b.startSec);
+}
+
+/**
+ * Parses a selective dialogue/scripture .SRT (or JSON backup) back into structured
+ * DialogueSubtitleEntry[] without breaking scripture citations like "Bakara: 15 — \"...\"" or "Matta 5:9 — \"...\"".
+ */
+export function parseSelectiveSrtToEntries(rawContent: string): DialogueSubtitleEntry[] {
+  const normalized = rawContent.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return [];
+  const now = Date.now();
+
+  if (normalized.startsWith('[') || normalized.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(normalized) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { entries?: unknown[] }).entries)
+          ? (parsed as { entries: unknown[] }).entries
+          : null;
+      if (list) {
+        const out: DialogueSubtitleEntry[] = [];
+        list.forEach((raw, idx) => {
+          if (!raw || typeof raw !== 'object') return;
+          const item = raw as Record<string, unknown>;
+          const text = String(item.text || '').trim();
+          const startSec = Number(item.startSec);
+          const endSec = Number(item.endSec);
+          if (!text || !Number.isFinite(startSec)) return;
+          const rawKind = String(item.kind || '');
+          const kind = rawKind === 'ayet' || rawKind === 'alinti' ? rawKind : 'diyalog';
+          out.push({
+            id: `sel_json_${now}_${idx}`,
+            startSec: Number(Math.max(0, startSec).toFixed(2)),
+            endSec: Number(Math.max(startSec + 0.5, Number.isFinite(endSec) ? endSec : startSec + 3).toFixed(2)),
+            source: String(item.source || '').trim(),
+            text,
+            kind,
+          });
+        });
+        if (out.length > 0) return out.sort((a, b) => a.startSec - b.startSec);
+      }
+    } catch {
+      // fall through to SRT parsing
+    }
+  }
+
+  const parsed = parseSrtToSegments(normalized);
+  if (parsed.length === 0) return [];
+
+  return parsed.map((seg, idx) => {
+    const raw = seg.text.trim();
+    let source = '';
+    let text = raw;
+    let kind: DialogueSubtitleEntry['kind'] = 'diyalog';
+
+    // 1. Check em-dash citation format first: "Bakara: 15 — \"...\"" or "Matta 5:9 — \"...\""
+    const emDashMatch = raw.match(/^([^"“”]{1,48}?)\s+[—–]\s+(.+)$/);
+    if (emDashMatch) {
+      source = emDashMatch[1].trim();
+      text = emDashMatch[2].trim();
+      kind = /\d/.test(source) ? 'ayet' : 'alinti';
+    } else {
+      // 2. Check standard speaker colon format before any opening quote: "Kral: \"...\""
+      const firstQuoteIdx = raw.search(/["“]/);
+      const colonIdx = raw.indexOf(':');
+      if (colonIdx > 0 && colonIdx <= 36 && (firstQuoteIdx < 0 || colonIdx < firstQuoteIdx)) {
+        source = raw.slice(0, colonIdx).trim();
+        text = raw.slice(colonIdx + 1).trim();
+        kind = /\d/.test(source) ? 'ayet' : 'diyalog';
+      } else {
+        // 3. No source prefix (e.g., quoted scripture verse without certain citation)
+        source = '';
+        text = raw;
+        kind = 'ayet';
+      }
+    }
+
+    return {
+      id: `sel_srt_${now}_${idx}`,
+      startSec: seg.startSec,
+      endSec: seg.endSec,
+      source,
+      text,
+      kind,
+    };
+  });
 }

@@ -35,8 +35,8 @@ export interface ApiCallOptions {
   onRetryWait?: (notice: RetryNotice | null) => void;
 }
 
-const DEEPGRAM_INTER_CHUNK_DELAY_MS = 1000;
-const DEEPGRAM_FALLBACK_RETRY_DELAYS_SEC = [10, 15, 25, 30, 45];
+const DEEPGRAM_INTER_CHUNK_DELAY_MS = 600;
+const DEEPGRAM_FALLBACK_RETRY_DELAYS_SEC = [5, 10, 15, 25, 35];
 const GEMINI_ALIGN_RETRY_DELAYS_SEC = [8, 18, 30];
 
 // In-memory resume cache keyed by file signature + deepgramModel
@@ -165,6 +165,7 @@ async function runSingleFetch<T>(
     (typeof parsedBody?.error === 'string' && parsedBody.error) ||
     `Sunucu hatası (${res.status})`;
   const isQuotaOrBusy =
+    res.status === 408 ||
     res.status === 429 ||
     res.status === 502 ||
     res.status === 503 ||
@@ -179,9 +180,11 @@ async function runSingleFetch<T>(
 
   const upstream = Number(parsedBody?.upstreamStatus || res.status);
   const reason =
-    upstream === 503 || upstream === 502 || upstream === 504
-      ? `Sunucu geçici olarak yoğun (${upstream})`
-      : 'Hız sınırına ulaşıldı (429)';
+    upstream === 408 || upstream === 499
+      ? `Yükleme zaman aşımı (${upstream})`
+      : upstream === 500 || upstream === 502 || upstream === 503 || upstream === 504
+        ? `Sunucu geçici olarak yoğun (${upstream})`
+        : 'Hız sınırına ulaşıldı (429)';
 
   return {
     ok: false,
@@ -278,7 +281,7 @@ export async function transcribeAudioInChunks(
     onRetryWait?: (notice: RetryNotice | null) => void;
   }
 ): Promise<TranscriptSegment[]> {
-  const chunks = await sliceAudioIntoWavChunks(audioFile, 300, (msg) => {
+  const chunks = await sliceAudioIntoWavChunks(audioFile, 180, (msg) => {
     callbacks.onProgress?.({
       phase: 'decoding',
       currentChunk: 0,
@@ -289,7 +292,7 @@ export async function transcribeAudioInChunks(
 
   const deepgramModel = settings.deepgramModel === 'nova-2' ? 'nova-2' : 'nova-3';
 
-  const fileKey = `${audioFile.name}:${audioFile.size}:${audioFile.lastModified}:${deepgramModel}`;
+  const fileKey = `${audioFile.name}:${audioFile.size}:${audioFile.lastModified}:${deepgramModel}:180`;
   let fileCache = completedChunksCache.get(fileKey);
   if (!fileCache) {
     fileCache = new Map<number, TranscriptSegment[]>();
@@ -696,14 +699,50 @@ export interface DialogueSubtitleProgress {
   message: string;
 }
 
-const DIALOGUE_SINGLE_CALL_MAX_SEC = 1500; // <= 25 minutes -> 1 single Hydrogen call
-const DIALOGUE_BLOCK_SEC = 1200; // 20-minute blocks for 1-hour documentaries (~3 calls total)
-const DIALOGUE_INTER_BLOCK_DELAY_MS = 1200;
+const DIALOGUE_SINGLE_CALL_MAX_SEC = 420; // <= 7 minutes -> 1 focused Hydrogen call
+const DIALOGUE_BLOCK_SEC = 360; // 6-minute focused blocks (~70-100 lines each) so Hydrogen never skims or misses verses/dialogues
+const DIALOGUE_OVERLAP_SEC = 20; // 20s boundary overlap so quotes crossing a block edge are never cut in half
+const DIALOGUE_INTER_BLOCK_DELAY_MS = 850;
+
+function normalizeDialogueCompare(s: string): string {
+  return s
+    .toLocaleLowerCase('tr-TR')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function areOverlappingDuplicateQuotes(
+  a: Pick<DialogueSubtitleEntry, 'startSec' | 'endSec' | 'text'>,
+  b: Pick<DialogueSubtitleEntry, 'startSec' | 'endSec' | 'text'>
+): boolean {
+  const overlapStart = Math.max(a.startSec, b.startSec);
+  const overlapEnd = Math.min(a.endSec, b.endSec);
+  const overlapDur = Math.max(0, overlapEnd - overlapStart);
+  const minDur = Math.max(0.5, Math.min(a.endSec - a.startSec, b.endSec - b.startSec));
+  const timeClose = Math.abs(a.startSec - b.startSec) < 3.5 || overlapDur / minDur >= 0.45;
+  if (!timeClose) return false;
+
+  const na = normalizeDialogueCompare(a.text);
+  const nb = normalizeDialogueCompare(b.text);
+  if (!na || !nb) return false;
+  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
+
+  const setA = new Set(na.split(' ').filter((w) => w.length >= 2));
+  const setB = new Set(nb.split(' ').filter((w) => w.length >= 2));
+  if (setA.size === 0 || setB.size === 0) return false;
+  let inter = 0;
+  for (const w of setA) {
+    if (setB.has(w)) inter++;
+  }
+  const similarity = inter / Math.min(setA.size, setB.size);
+  return similarity >= 0.55;
+}
 
 /**
- * Extracts ONLY direct dialogues (kings, prophets, priests, historical quotes) and sacred scripture
+ * Extracts ALL direct dialogues (kings, prophets, priests, historical quotes) and sacred scripture
  * verses (Quran, Torah, Bible) from a full timestamped transcript via free Gemini 4 Hydrogen,
- * strictly anchored to original Deepgram timestamps.
+ * using short overlapping windows strictly anchored to original Deepgram timestamps.
  */
 export async function extractDialogueSubtitlesWithHydrogen(
   transcriptSegments: TranscriptSegment[],
@@ -728,11 +767,12 @@ export async function extractDialogueSubtitlesWithHydrogen(
     let cursor = 0;
     while (cursor < effectiveTotal - 1) {
       const remaining = effectiveTotal - cursor;
+      const winStart = cursor === 0 ? 0 : round2(Math.max(0, cursor - DIALOGUE_OVERLAP_SEC));
       const nextEnd =
-        remaining <= DIALOGUE_BLOCK_SEC + 300
+        remaining <= DIALOGUE_BLOCK_SEC + 120
           ? effectiveTotal
           : round2(cursor + DIALOGUE_BLOCK_SEC);
-      windows.push({ startSec: round2(cursor), endSec: nextEnd });
+      windows.push({ startSec: winStart, endSec: nextEnd });
       cursor = nextEnd;
     }
   }
@@ -766,8 +806,8 @@ export async function extractDialogueSubtitlesWithHydrogen(
       extractedCount: allEntries.length,
       message:
         windows.length === 1
-          ? 'Gemini 4 Hydrogen ile diyaloglar ve ayet alıntıları ayıklanıyor...'
-          : `Gemini 4 Hydrogen ile diyalog ve ayet taraması: Bölüm ${bIdx + 1}/${windows.length}...`,
+          ? 'Gemini 4 Hydrogen ile tüm diyaloglar ve ayet alıntıları satır satır taranıyor...'
+          : `Gemini 4 Hydrogen ile detaylı diyalog ve ayet taraması: Bölüm ${bIdx + 1}/${windows.length}...`,
     });
 
     const { data, usedModelIndex } = await sendWithModelFailover<{
@@ -814,26 +854,40 @@ export async function extractDialogueSubtitlesWithHydrogen(
       const text = String(item.text || '').trim();
       if (!text) continue;
 
-      // Avoid near-duplicate entries across block boundaries
-      const isDuplicate = allEntries.some(
-        (existing) =>
-          Math.abs(existing.startSec - startSec) < 1.0 &&
-          existing.text.toLocaleLowerCase('tr-TR') === text.toLocaleLowerCase('tr-TR')
-      );
-      if (isDuplicate) continue;
-
       const kind: DialogueSubtitleKind =
         item.kind === 'ayet' || item.kind === 'alinti' ? item.kind : 'diyalog';
       const cleanedSource = String(item.source || '').trim();
-
-      allEntries.push({
+      const candidate: DialogueSubtitleEntry = {
         id: `dsub-${Date.now()}-${allEntries.length}-${Math.random().toString(36).slice(2, 6)}`,
         startSec,
         endSec,
         source: cleanedSource || (kind === 'diyalog' ? 'Konuşmacı' : ''),
         text,
         kind,
-      });
+      };
+
+      // Deduplicate quotes caught across 20s block overlaps, preferring the richer/more complete version
+      const dupIdx = allEntries.findIndex((existing) =>
+        areOverlappingDuplicateQuotes(existing, candidate)
+      );
+      if (dupIdx >= 0) {
+        const existing = allEntries[dupIdx];
+        const candidateHasBetterSource =
+          Boolean(candidate.source) &&
+          (!existing.source || existing.source === 'Konuşmacı') &&
+          candidate.source !== 'Konuşmacı';
+        const candidateIsFuller = candidate.text.length > existing.text.length + 8;
+        if (candidateHasBetterSource || candidateIsFuller) {
+          allEntries[dupIdx] = {
+            ...candidate,
+            id: existing.id,
+            source: candidate.source || existing.source,
+          };
+        }
+        continue;
+      }
+
+      allEntries.push(candidate);
     }
 
     allEntries.sort((a, b) => a.startSec - b.startSec);

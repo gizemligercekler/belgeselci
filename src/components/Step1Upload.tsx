@@ -11,6 +11,8 @@ import {
   Loader2,
   ShieldCheck,
   AlertCircle,
+  MessageSquareQuote,
+  Bookmark,
 } from 'lucide-react';
 import { TimingPlanEntry, TranscriptSegment, UploadedImage } from '../types/editor';
 import { formatMMSS } from '../utils/timelineMath';
@@ -25,6 +27,10 @@ interface Step1UploadProps {
   srtSegments: TranscriptSegment[];
   timingPlanFileName: string;
   timingPlanEntries: TimingPlanEntry[];
+  selectiveSrtFileName: string;
+  selectiveSubtitlesCount: number;
+  chapterTitlesFileName: string;
+  chapterTitlesCount: number;
   isProcessing: boolean;
   progress: TranscribeProgress | null;
   retryNotice: RetryNotice | null;
@@ -39,6 +45,10 @@ interface Step1UploadProps {
   onClearSrt: () => void;
   onUploadTimingPlan: (file: File) => void;
   onClearTimingPlan: () => void;
+  onUploadSelectiveSrt: (file: File) => void;
+  onClearSelectiveSrt: () => void;
+  onUploadChapterTitles: (file: File) => void;
+  onClearChapterTitles: () => void;
   onStartProcess: () => void;
   onCancelProcess: () => void;
   onGoToExistingTimeline: () => void;
@@ -53,6 +63,10 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   srtSegments,
   timingPlanFileName,
   timingPlanEntries,
+  selectiveSrtFileName,
+  selectiveSubtitlesCount,
+  chapterTitlesFileName,
+  chapterTitlesCount,
   isProcessing,
   progress,
   retryNotice,
@@ -67,6 +81,10 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   onClearSrt,
   onUploadTimingPlan,
   onClearTimingPlan,
+  onUploadSelectiveSrt,
+  onClearSelectiveSrt,
+  onUploadChapterTitles,
+  onClearChapterTitles,
   onStartProcess,
   onCancelProcess,
   onGoToExistingTimeline,
@@ -75,6 +93,8 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const srtInputRef = useRef<HTMLInputElement>(null);
   const txtInputRef = useRef<HTMLInputElement>(null);
+  const selectiveSrtInputRef = useRef<HTMLInputElement>(null);
+  const chaptersInputRef = useRef<HTMLInputElement>(null);
 
   const [audioDragOver, setAudioDragOver] = useState(false);
   const [imagesDragOver, setImagesDragOver] = useState(false);
@@ -368,6 +388,139 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Optional Selective Dialogue & Scripture Subtitles (.srt) */}
+            <input
+              ref={selectiveSrtInputRef}
+              type="file"
+              accept=".srt,.json,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadSelectiveSrt(file);
+                e.target.value = '';
+              }}
+            />
+            <div className="border-t border-white/[0.05] pt-3">
+              {selectiveSubtitlesCount > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <MessageSquareQuote className="h-4 w-4 shrink-0 text-[#D99B26]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#E2E8F0]">
+                        {selectiveSrtFileName || 'Seçme Altyazı (Diyalog & Ayet)'}
+                      </p>
+                      <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
+                        {selectiveSubtitlesCount} diyalog / ayet satırı yüklendi · Videoya gömülecek
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => selectiveSrtInputRef.current?.click()}
+                      title="Başka bir seçme .SRT dosyası yükle"
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
+                    >
+                      Değiştir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearSelectiveSrt}
+                      title="Seçme altyazıyı kaldır"
+                      className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-[#64748B]">
+                    İndirdiğiniz seçme diyalog &amp; ayet altyazısı (.srt):
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={() => selectiveSrtInputRef.current?.click()}
+                    className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                  >
+                    <MessageSquareQuote className="h-3.5 w-3.5 text-[#D99B26]" />
+                    <span>Seçme .SRT Yükle</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Optional Documentary Chapter Titles (.txt / .ass / .srt) */}
+            <input
+              ref={chaptersInputRef}
+              type="file"
+              accept=".txt,.ass,.srt,.json,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) onUploadChapterTitles(file);
+                e.target.value = '';
+              }}
+            />
+            <div className="border-t border-white/[0.05] pt-3">
+              {chapterTitlesCount > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[#D99B26]/30 bg-[#0B0F17] px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Bookmark className="h-4 w-4 shrink-0 text-[#D99B26]" />
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#E2E8F0]">
+                        {chapterTitlesFileName || 'Bölüm Başlıkları (Sol Alt Title)'}
+                      </p>
+                      <p className="font-mono text-[11px] tabular-nums text-[#D99B26]">
+                        {chapterTitlesCount} bölüm başlığı yüklendi · Sol alt title hazır
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => chaptersInputRef.current?.click()}
+                      title="Başka bir bölüm başlığı dosyası yükle"
+                      className="rounded px-1.5 py-0.5 text-[11px] text-[#94A3B8] hover:bg-white/[0.05] hover:text-[#F1F5F9]"
+                    >
+                      Değiştir
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearChapterTitles}
+                      title="Bölüm başlıklarını kaldır"
+                      className="rounded p-1 text-[#64748B] hover:bg-white/[0.05] hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-[#64748B]">
+                      İndirdiğiniz bölüm başlıkları (.txt veya .ass):
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() => chaptersInputRef.current?.click()}
+                      className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9] disabled:opacity-50"
+                    >
+                      <Bookmark className="h-3.5 w-3.5 text-[#D99B26]" />
+                      <span>Başlık Yükle</span>
+                    </button>
+                  </div>
+                  <p className="font-mono text-[10px] text-[#475569]">
+                    Ön Hazırlık&apos;tan indirilen .TXT veya .ASS dosyaları doğrudan geri yüklenir
+                  </p>
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
@@ -571,11 +724,11 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
                     Ses dosyasını tekrar seçin ({audioFileName}) · Görsel: {images.length} adet
                   </span>
                 ) : audioFileName ? (
-                  `Ses: ${formatMMSS(totalAudioDuration)}${timingPlanEntries.length > 0 ? ` · Plan: ${timingPlanEntries.length} sahne (.TXT)` : ''} · Görsel: ${images.length} adet`
+                  `Ses: ${formatMMSS(totalAudioDuration)}${timingPlanEntries.length > 0 ? ` · Plan: ${timingPlanEntries.length} sahne` : ''}${selectiveSubtitlesCount > 0 ? ` · Seçme Altyazı: ${selectiveSubtitlesCount}` : ''}${chapterTitlesCount > 0 ? ` · Başlık: ${chapterTitlesCount}` : ''} · Görsel: ${images.length} adet`
                 ) : srtSegments.length > 0 ? (
-                  `SRT: ${formatMMSS(totalAudioDuration)} (${srtSegments.length} satır)${timingPlanEntries.length > 0 ? ` · Plan: ${timingPlanEntries.length} sahne (.TXT)` : ''} · Görsel: ${images.length} adet`
+                  `SRT: ${formatMMSS(totalAudioDuration)} (${srtSegments.length} satır)${timingPlanEntries.length > 0 ? ` · Plan: ${timingPlanEntries.length} sahne` : ''}${selectiveSubtitlesCount > 0 ? ` · Seçme Altyazı: ${selectiveSubtitlesCount}` : ''}${chapterTitlesCount > 0 ? ` · Başlık: ${chapterTitlesCount}` : ''} · Görsel: ${images.length} adet`
                 ) : timingPlanEntries.length > 0 ? (
-                  `Süre Planı (.TXT): ${timingPlanEntries.length} sahne (${formatMMSS(totalAudioDuration)}) · Görsel: ${images.length} adet`
+                  `Süre Planı (.TXT): ${timingPlanEntries.length} sahne (${formatMMSS(totalAudioDuration)})${selectiveSubtitlesCount > 0 ? ` · Seçme Altyazı: ${selectiveSubtitlesCount}` : ''}${chapterTitlesCount > 0 ? ` · Başlık: ${chapterTitlesCount}` : ''} · Görsel: ${images.length} adet`
                 ) : (
                   'Başlamak için ses, .SRT veya .TXT süre planı ve en az 1 görsel seçin.'
                 )}

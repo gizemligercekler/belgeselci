@@ -33,6 +33,7 @@ import {
   TranscriptSegment,
 } from '../types/editor';
 import {
+  chaptersToTxt,
   dialogueEntriesToSrt,
   formatHHMMSS,
   parseFlexibleTimeSec,
@@ -821,6 +822,15 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
   const handleDownloadPromptsOnlyTxt = () => {
     if (!promptsOnlyTxt) return;
     downloadTextFile(`${baseName}_promptlar.txt`, promptsOnlyTxt, 'text/plain;charset=utf-8');
+  };
+
+  const handleDownloadChaptersTxt = () => {
+    if (chapterEntries.length === 0) return;
+    downloadTextFile(
+      `${baseName}_bolum_basliklari.txt`,
+      chaptersToTxt(chapterEntries),
+      'text/plain;charset=utf-8'
+    );
   };
 
   const handleDownloadChaptersAss = () => {
@@ -1990,7 +2000,7 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                   </h2>
                   <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#64748B]">
                     {isExtractingSelective
-                      ? 'Uzun transkriptler 20 dakikalık bloklarda taranır; bulunan diyalog ve ayetler anlık olarak buraya eklenir.'
+                      ? 'Uzun transkriptler 6 dakikalık bloklarda satır satır taranır; bulunan diyalog ve ayetler anlık olarak buraya eklenir.'
                       : 'Soldaki "3. Seçme Altyazı" bölümünden Hydrogen ile otomatik ayıklama başlatabilir ya da "+ Satır Ekle" ile elle ekleyebilirsiniz.'}
                   </p>
                 </div>
@@ -2225,14 +2235,26 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
                     <span>Bölüm Ekle</span>
                   </button>
                   {chapterEntries.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleDownloadChaptersAss}
-                      className="flex items-center gap-1.5 rounded-md bg-[#D99B26] px-3 py-1.5 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38]"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>.ASS İndir</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleDownloadChaptersAss}
+                        title="Render için hazır .ASS dosyasını indir (01 Ses & Görseller'den de geri yüklenebilir)"
+                        className="flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                      >
+                        <Download className="h-3.5 w-3.5 text-[#D99B26]" />
+                        <span>.ASS İndir</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadChaptersTxt}
+                        title="Düzenlenebilir yedek .TXT olarak indir (01 Ses & Görseller'den tekrar yüklenebilir)"
+                        className="flex items-center gap-1.5 rounded-md bg-[#D99B26] px-3 py-1.5 text-xs font-semibold text-[#0B0F17] transition-colors hover:bg-[#E5AA38]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Başlıkları İndir (.TXT)</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>

@@ -152,8 +152,8 @@ export function getSubtitlePreviewPresentation(
         ? 'bottom-[16%] flex justify-center'
         : 'bottom-4 sm:bottom-6 flex justify-center';
 
-  // ASS FontSize 22 at 1080p PlayResY~288 scales nicely around ~14-18px in preview, ~24px fullscreen
-  const computedPx = Math.max(10, Math.round(style.fontSize * 0.78 * scaleFactor));
+  // True 1920x1080 ASS render uses fontSize * 2.0 px (e.g. 22 -> 44px = ~4.1% of 1080p height)
+  const computedPx = Math.max(10, Math.round(style.fontSize * 0.72 * scaleFactor));
   const outlinePx = Math.max(1, Math.round(style.outlineWidth * 0.85 * scaleFactor));
 
   const textStyle: React.CSSProperties = {

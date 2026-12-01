@@ -23,6 +23,8 @@ import {
 } from './types/editor';
 import {
   dialogueEntriesToSegments,
+  parseChapterTitlesFile,
+  parseSelectiveSrtToEntries,
   parseSrtToSegments,
   parseTimingPlanTxt,
   readAudioDuration,
@@ -222,6 +224,12 @@ export default function App() {
   const [chapterTitles, setChapterTitles] = useState<ChapterTitleEntry[]>(
     Array.isArray(saved?.chapterTitles) ? saved.chapterTitles : []
   );
+  const [selectiveSrtFileName, setSelectiveSrtFileName] = useState<string>(
+    saved?.selectiveSrtFileName || ''
+  );
+  const [chapterTitlesFileName, setChapterTitlesFileName] = useState<string>(
+    saved?.chapterTitlesFileName || ''
+  );
   const [alignmentModelUsed, setAlignmentModelUsed] = useState<string>(
     saved?.alignmentModelUsed || ''
   );
@@ -292,9 +300,11 @@ export default function App() {
         subtitleSourceMode,
         subtitleStyle,
         selectiveSubtitles,
+        selectiveSrtFileName,
         burnChapterTitles,
         chapterTitleStyle,
         chapterTitles,
+        chapterTitlesFileName,
         alignmentModelUsed,
         transcriptSegments,
         scenes,
@@ -312,9 +322,11 @@ export default function App() {
     subtitleSourceMode,
     subtitleStyle,
     selectiveSubtitles,
+    selectiveSrtFileName,
     burnChapterTitles,
     chapterTitleStyle,
     chapterTitles,
+    chapterTitlesFileName,
     alignmentModelUsed,
     transcriptSegments,
     scenes,
@@ -688,7 +700,9 @@ export default function App() {
     setTotalAudioDuration(0);
     setTranscriptSegments([]);
     setSelectiveSubtitles([]);
+    setSelectiveSrtFileName('');
     setChapterTitles([]);
+    setChapterTitlesFileName('');
     setScenes([]);
     setAlignmentModelUsed('');
     setErrorMessage(null);
@@ -707,28 +721,52 @@ export default function App() {
   };
 
   const handleUploadCustomSelectiveSrt = async (file: File) => {
+    setErrorMessage(null);
     try {
       const raw = await file.text();
-      const parsed = parseSrtToSegments(raw);
-      if (parsed.length === 0) return;
-      const converted: DialogueSubtitleEntry[] = parsed.map((seg, idx) => {
-        const colonIdx = seg.text.indexOf(':');
-        const hasPrefix = colonIdx > 0 && colonIdx <= 32;
-        return {
-          id: `custom_srt_${Date.now()}_${idx}`,
-          startSec: seg.startSec,
-          endSec: seg.endSec,
-          kind: 'diyalog',
-          source: hasPrefix ? seg.text.slice(0, colonIdx).trim() : '',
-          text: hasPrefix ? seg.text.slice(colonIdx + 1).trim() : seg.text.trim(),
-        };
-      });
+      const converted = parseSelectiveSrtToEntries(raw);
+      if (converted.length === 0) {
+        setErrorMessage(
+          'Seçme altyazı (.srt) dosyasından geçerli bir satır okunamadı. Zaman damgalı UTF-8 .srt dosyası seçin.'
+        );
+        return;
+      }
       setSelectiveSubtitles(converted);
+      setSelectiveSrtFileName(file.name);
       setSubtitleSourceMode('selective');
       setBurnSubtitles(true);
     } catch {
-      // ignore invalid custom srt
+      setErrorMessage('Seçme altyazı dosyası okunamadı.');
     }
+  };
+
+  const handleClearSelectiveSrt = () => {
+    setSelectiveSubtitles([]);
+    setSelectiveSrtFileName('');
+  };
+
+  const handleUploadChapterTitles = async (file: File) => {
+    setErrorMessage(null);
+    try {
+      const raw = await file.text();
+      const parsed = parseChapterTitlesFile(raw, chapterTitleStyle.defaultDurationSec);
+      if (parsed.length === 0) {
+        setErrorMessage(
+          'Bölüm başlıkları dosyasından geçerli satır okunamadı. Ön Hazırlık’tan indirilen .TXT veya .ASS dosyasını seçin.'
+        );
+        return;
+      }
+      setChapterTitles(parsed);
+      setChapterTitlesFileName(file.name);
+      setBurnChapterTitles(true);
+    } catch {
+      setErrorMessage('Bölüm başlıkları dosyası okunamadı.');
+    }
+  };
+
+  const handleClearChapterTitles = () => {
+    setChapterTitles([]);
+    setChapterTitlesFileName('');
   };
 
   const activeSubtitleSegments = useMemo<TranscriptSegment[]>(() => {
@@ -785,11 +823,13 @@ export default function App() {
     }
     if (extractedSelective && extractedSelective.length > 0) {
       setSelectiveSubtitles(extractedSelective);
+      setSelectiveSrtFileName('Ön Hazırlık Seçme Altyazı (.srt)');
       setSubtitleSourceMode('selective');
       setBurnSubtitles(true);
     }
     if (extractedChapters && extractedChapters.length > 0) {
       setChapterTitles(extractedChapters);
+      setChapterTitlesFileName('Ön Hazırlık Bölüm Başlıkları (.txt)');
       setBurnChapterTitles(true);
     }
     if (generatedPlan && generatedPlan.length > 0) {
@@ -851,6 +891,10 @@ export default function App() {
             srtSegments={srtSegments}
             timingPlanFileName={timingPlanFileName}
             timingPlanEntries={timingPlanEntries}
+            selectiveSrtFileName={selectiveSrtFileName}
+            selectiveSubtitlesCount={selectiveSubtitles.length}
+            chapterTitlesFileName={chapterTitlesFileName}
+            chapterTitlesCount={chapterTitles.length}
             isProcessing={isProcessing}
             progress={progress}
             retryNotice={retryNotice}
@@ -865,6 +909,10 @@ export default function App() {
             onClearSrt={handleClearSrt}
             onUploadTimingPlan={handleUploadTimingPlan}
             onClearTimingPlan={handleClearTimingPlan}
+            onUploadSelectiveSrt={(file) => void handleUploadCustomSelectiveSrt(file)}
+            onClearSelectiveSrt={handleClearSelectiveSrt}
+            onUploadChapterTitles={(file) => void handleUploadChapterTitles(file)}
+            onClearChapterTitles={handleClearChapterTitles}
             onStartProcess={handleStartProcess}
             onCancelProcess={handleCancelProcess}
             onGoToExistingTimeline={() => setActiveStep(2)}

@@ -210,9 +210,11 @@ export interface PersistedSession {
   subtitleSourceMode?: SubtitleSourceMode;
   subtitleStyle?: SubtitleStyleConfig;
   selectiveSubtitles?: DialogueSubtitleEntry[];
+  selectiveSrtFileName?: string;
   burnChapterTitles?: boolean;
   chapterTitleStyle?: ChapterTitleStyleConfig;
   chapterTitles?: ChapterTitleEntry[];
+  chapterTitlesFileName?: string;
   alignmentModelUsed: string;
   transcriptSegments: TranscriptSegment[];
   scenes: TimelineScene[];
